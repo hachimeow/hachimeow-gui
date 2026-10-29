@@ -187,8 +187,10 @@ impl DeviceDto {
             page_size: 256,
             key_fingerprint_hex: "—".into(),
             pubkey_fingerprint_hex: format!("0x{:08X}", i.pubkey_fingerprint),
-            security_mode: if i.encrypted {
+            security_mode: if i.encrypted && (i.format != 4 || i.capabilities & 64 == 0) {
                 "v3_encrypted_unsupported"
+            } else if i.encrypted {
+                "production_confidential"
             } else {
                 "signed_plaintext"
             },

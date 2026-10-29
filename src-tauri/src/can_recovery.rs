@@ -34,14 +34,26 @@ fn profiles() -> Vec<Profile> {
         id: crate::hpm_can_profiles::EVK_PROFILE.into(),
         family: "hpm",
         name: "HPM5300EVK / HPM V3".into(),
-        description: "HPM5300EVK；签名 .hpmota/3；无地址时可显式 LSS 分配。IMU 产品身份尚未登记。"
-            .into(),
+        description: "HPM5300EVK；按设备能力选择签名V3包；无地址时可显式LSS分配。".into(),
         image: "/recovery/hpm-evk.png",
         available: true,
         reason: None,
         vendor: crate::hpm_can_profiles::VENDOR,
         product: crate::hpm_can_profiles::EVK_PRODUCT,
     }];
+    out.push(Profile {
+        id: crate::hpm_can_profiles::BIMU_PROFILE.into(),
+        family: "hpm",
+        name: "底盘九轴 IMU / bimu".into(),
+        description:
+            "HPM5361底盘IMU；Vendor 0x6865786D / Product 0x62696D75。图为模块示意，操作前确认型号。"
+                .into(),
+        image: "/recovery/hpm-bimu.svg",
+        available: true,
+        reason: None,
+        vendor: crate::hpm_can_profiles::VENDOR,
+        product: crate::hpm_can_profiles::BIMU_PRODUCT,
+    });
     for t in hexmeow_dfu_targets::TARGETS {
         let (family, image) = match t.backend() {
             hexmeow_dfu_targets::TargetBackend::StandardMeowpkg => {

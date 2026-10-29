@@ -53,6 +53,7 @@ fn fixture() -> (Vec<u8>, DeviceInfo, Vec<u8>, Vec<u8>) {
     image[MANIFEST..MANIFEST + 96].copy_from_slice(&d);
     image[MANIFEST + 96..MANIFEST + 160].copy_from_slice(&sig.to_bytes());
     let info = DeviceInfo {
+        format: 3,
         uid: [7; 16],
         chip_family: 0x5300,
         hardware: 0,
@@ -90,7 +91,13 @@ fn wire_info(info: &DeviceInfo) -> Vec<u8> {
         word(&mut b, o, v);
     }
     b[52] = info.encrypted as u8;
-    b[68] = 3;
+    b[68] = info.format as u8;
+    if info.format == 4 {
+        b[70..72].copy_from_slice(&1u16.to_le_bytes());
+        word(&mut b, 72, 0x3000);
+        word(&mut b, 76, 0x80004000);
+        word(&mut b, 80, 0xbd000);
+    }
     b
 }
 #[test]
@@ -275,4 +282,100 @@ fn identity_change_and_cancellation_prevent_further_mutation() {
     assert_eq!(t.next, 4096);
     assert!(!t.requests.iter().any(|p| [COMMIT, JUMP].contains(&p[0])));
     assert_eq!(t.requests.last().unwrap()[0], RELEASE);
+}
+
+fn hex_bytes(s: &str) -> Vec<u8> {
+    s.as_bytes()
+        .chunks_exact(2)
+        .map(|p| u8::from_str_radix(std::str::from_utf8(p).unwrap(), 16).unwrap())
+        .collect()
+}
+fn fixture4(encrypted: bool) -> (Vec<u8>, DeviceInfo) {
+    let v: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/v3-format4-vector.json")).unwrap();
+    let mut image = vec![255; v["image_size"].as_u64().unwrap() as usize];
+    image[0x1000..].fill(v["code_fill"].as_u64().unwrap() as u8);
+    image[..96].copy_from_slice(&hex_bytes(v["descriptor"].as_str().unwrap()));
+    image[96..160].copy_from_slice(&hex_bytes(v["signature"].as_str().unwrap()));
+    let (_, mut info, _, _) = fixture();
+    info.format = 4;
+    info.encrypted = encrypted;
+    if encrypted {
+        info.capabilities = (info.capabilities | 256 | 64) & !CAP_PLAINTEXT;
+    } else {
+        info.capabilities |= 256;
+        word(&mut image, 24, 0);
+        image[80..96].fill(0);
+        let mut scalar = [0u8; 32];
+        scalar[31] = 1;
+        let key = SigningKey::from_bytes((&scalar).into()).unwrap();
+        let mut hash = Sha256::new();
+        hash.update(b"hexmeow-hpmota/3");
+        hash.update(&image[..96]);
+        hash.update(&image[32..64]);
+        let sig: Signature = key.sign_prehash(&hash.finalize()).unwrap();
+        image[96..160].copy_from_slice(&sig.to_bytes());
+    }
+    let mut z = ZipWriter::new(Cursor::new(Vec::new()));
+    let options = SimpleFileOptions::default();
+    z.start_file("meta.json", options).unwrap();
+    write!(z,"{}",serde_json::json!({"format":"hpm-bl-ota/4","layout":"app-tail-v1","public_key":v["public_key"],"product_code":info.product,"image_size":image.len()})).unwrap();
+    z.start_file("app.bin", options).unwrap();
+    z.write_all(&image).unwrap();
+    if encrypted {
+        z.start_file("key_wrap.bin", options).unwrap();
+        z.write_all(&hex_bytes(v["record"].as_str().unwrap()))
+            .unwrap();
+    }
+    (z.finish().unwrap().into_inner(), info)
+}
+#[test]
+fn format4_encrypted_public_vector_and_geometry() {
+    let (bytes, info) = fixture4(true);
+    let image = Artifact::parse(bytes.clone(), info.clone()).unwrap();
+    assert_eq!(image.image().len(), 0x3000);
+    assert_eq!(image.arv, 4);
+    assert_eq!(parse_info(&wire_info(&info)).unwrap(), info);
+    let mut wrong = info.clone();
+    wrong.format = 3;
+    assert!(Artifact::parse(bytes.clone(), wrong).is_err());
+    let mut geometry = wire_info(&info);
+    word(&mut geometry, 76, 0x80003000);
+    assert!(parse_info(&geometry).is_err());
+    let mut plain = info;
+    plain.encrypted = false;
+    assert!(Artifact::parse(bytes, plain).is_err());
+}
+#[test]
+fn format4_prepare_transmits_opaque_wrap_in_same_mailbox() {
+    let (bytes, info) = fixture4(true);
+    let artifact = Artifact::parse(bytes, info.clone()).unwrap();
+    let trace = Arc::new(Mutex::new(Trace::default()));
+    let mut session = claimed(trace.clone(), info, artifact.image_id()).unwrap();
+    session
+        .flash(&artifact, &AtomicBool::new(false), |_| {})
+        .unwrap();
+    let trace = trace.lock().unwrap();
+    let prepare = trace.requests.iter().find(|p| p[0] == PREPARE).unwrap();
+    assert_eq!(prepare.len(), 308);
+}
+
+#[test]
+fn format4_plaintext_tail_uses_same_entry_layout() {
+    let (bytes, info) = fixture4(false);
+    let a = Artifact::parse(bytes, info.clone()).unwrap();
+    let trace = Arc::new(Mutex::new(Trace::default()));
+    let mut session = claimed(trace.clone(), info, a.image_id()).unwrap();
+    session.flash(&a, &AtomicBool::new(false), |_| {}).unwrap();
+    let trace = trace.lock().unwrap();
+    assert_eq!(trace.next, 0x3000);
+    assert_eq!(
+        trace
+            .requests
+            .iter()
+            .find(|p| p[0] == PREPARE)
+            .unwrap()
+            .len(),
+        180
+    );
 }

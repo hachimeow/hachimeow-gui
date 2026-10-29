@@ -122,3 +122,7 @@ producer-heartbeat-time:
 
 Discovery only needs the node to heartbeat *at all*; the exact period only
 affects how fast it appears and how quickly an offline node ages out.
+
+## HPM V3 firmware upgrade identities
+
+The exact update-only catalog in `src-tauri/src/hpm_can_profiles.rs` recognizes `(6865786D,45564B33)` EVK3 and `(6865786D,62696D75)` bimu chassis 9-axis IMU. Both use the HPM V3 backend and their own recovery profile; no vendor wildcard is accepted. APP sensor/settings routing remains governed by the device catalog above.

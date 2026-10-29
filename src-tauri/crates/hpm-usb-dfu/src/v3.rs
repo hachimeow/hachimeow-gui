@@ -50,6 +50,7 @@ pub struct DeviceInfo {
     pub product: u32,
     pub capabilities: u32,
     pub encrypted: bool,
+    pub format: u16,
     pub floor: u32,
     pub pubkey_fingerprint: u32,
 }
@@ -57,7 +58,7 @@ pub fn parse_info(b: &[u8]) -> Result<DeviceInfo> {
     if b.len() != 128 {
         return Err(protocol("V3 GET_INFO requires 128 bytes"));
     }
-    if u16_at(b, 24) != VERSION || u16_at(b, 68) != 3 {
+    if u16_at(b, 24) != VERSION || ![3, 4].contains(&u16_at(b, 68)) {
         return Err(protocol("not a supported HPM V3 bootloader"));
     }
     let caps = u32_at(b, 64);
@@ -68,7 +69,14 @@ pub fn parse_info(b: &[u8]) -> Result<DeviceInfo> {
         || b[52] > 1
         || b[27] != 0
         || b[53..56].iter().any(|v| *v != 0)
-        || b[70..].iter().any(|v| *v != 0)
+        || (u16_at(b, 68) == 3 && b[70..].iter().any(|v| *v != 0))
+        || (u16_at(b, 68) == 4
+            && (caps & 256 == 0
+                || u16_at(b, 70) != 1
+                || u32_at(b, 72) != 0x3000
+                || u32_at(b, 76) != 0x80004000
+                || u32_at(b, 80) != 0xbd000
+                || b[84..].iter().any(|v| *v != 0)))
     {
         return Err(protocol("noncanonical V3 GET_INFO"));
     }
@@ -91,6 +99,7 @@ pub fn parse_info(b: &[u8]) -> Result<DeviceInfo> {
         product: u32_at(b, 60),
         capabilities: caps,
         encrypted: b[52] != 0,
+        format: u16_at(b, 68),
         floor: u32_at(b, 56),
         pubkey_fingerprint: u32_at(b, 48),
     })
@@ -100,6 +109,7 @@ pub fn parse_info(b: &[u8]) -> Result<DeviceInfo> {
 pub struct Artifact {
     image: Vec<u8>,
     manifest: Vec<u8>,
+    wrap: Vec<u8>,
     id: [u8; 20],
     device: DeviceInfo,
     pub source_sha256: String,
@@ -114,6 +124,8 @@ struct Metadata {
     public_key: String,
     product_code: u32,
     image_size: usize,
+    #[serde(default)]
+    layout: Option<String>,
 }
 impl Artifact {
     pub fn image(&self) -> &[u8] {
@@ -126,7 +138,9 @@ impl Artifact {
         self.id
     }
     pub fn parse(bytes: Vec<u8>, device: DeviceInfo) -> Result<Self> {
-        if device.encrypted || device.capabilities & CAP_PLAINTEXT == 0 {
+        if (device.encrypted && (device.format != 4 || device.capabilities & 64 == 0))
+            || (!device.encrypted && device.capabilities & CAP_PLAINTEXT == 0)
+        {
             return Err(bad(
                 "encrypted V3 is not implemented; plaintext downgrade is forbidden",
             ));
@@ -138,18 +152,21 @@ impl Artifact {
         let source_sha256 = hex(&Sha256::digest(&bytes));
         let mut archive = zip::ZipArchive::new(Cursor::new(bytes))
             .map_err(|e| bad(format!("invalid V3 ZIP: {e}")))?;
-        if archive.len() != 2 {
+        if archive.len() != 2 && !(device.format == 4 && device.encrypted && archive.len() == 3) {
             return Err(bad("V3 requires exactly meta.json and app0.bin"));
         }
         let mut meta = None;
         let mut image = None;
+        let mut wrapped = None;
         for i in 0..archive.len() {
             let mut f = archive
                 .by_index(i)
                 .map_err(|e| bad(format!("ZIP member: {e}")))?;
             let (limit, slot) = match f.name() {
                 "meta.json" => (4096, &mut meta),
-                "app0.bin" => (APP0_MAX_SIZE as usize, &mut image),
+                "app0.bin" if device.format == 3 => (APP0_MAX_SIZE as usize, &mut image),
+                "app.bin" if device.format == 4 => (0xbd000, &mut image),
+                "key_wrap.bin" if device.format == 4 && device.encrypted => (128, &mut wrapped),
                 _ => return Err(bad("unexpected V3 ZIP member")),
             };
             if slot.is_some() || f.size() > limit as u64 {
@@ -168,23 +185,38 @@ impl Artifact {
         let meta: Metadata = serde_json::from_slice(&meta.ok_or_else(|| bad("missing meta.json"))?)
             .map_err(|e| bad(format!("V3 metadata: {e}")))?;
         let image = image.ok_or_else(|| bad("missing app0.bin"))?;
-        if meta.format != "hpm-bl-ota/3"
+        if meta.format != format!("hpm-bl-ota/{}", device.format)
+            || (device.format == 4 && meta.layout.as_deref() != Some("app-tail-v1"))
+            || (device.format == 3 && meta.layout.is_some())
             || meta.product_code != device.product
             || meta.image_size != image.len()
         {
             return Err(bad("V3 format/product/size mismatch"));
         }
-        if image.len() < 0x4000 || image.len() > APP0_MAX_SIZE as usize || image.len() % 4096 != 0 {
+        let manifest_offset = if device.format == 3 { MANIFEST } else { 0 };
+        let minimum = if device.format == 3 { 0x4000 } else { 0x2000 };
+        let maximum = if device.format == 3 {
+            APP0_MAX_SIZE as usize
+        } else {
+            0xbd000
+        };
+        if image.len() < minimum || image.len() > maximum || image.len() % 4096 != 0 {
             return Err(bad("V3 image geometry"));
         }
-        let d = &image[MANIFEST..MANIFEST + 96];
-        let sig = &image[MANIFEST + 96..MANIFEST + 160];
+        let d = &image[manifest_offset..manifest_offset + 96];
+        let sig = &image[manifest_offset + 96..manifest_offset + 160];
+        let mut layout = [0u8; 32];
+        if device.format == 4 {
+            for (i, value) in [1u32, 0x3000, 0x80004000, 0x1000].iter().enumerate() {
+                layout[i * 4..i * 4 + 4].copy_from_slice(&value.to_le_bytes());
+            }
+        }
         if &d[..4] != b"HPM3"
-            || u16_at(d, 4) != 3
+            || u16_at(d, 4) != device.format
             || u16_at(d, 6) != 96
-            || d[64..].iter().any(|v| *v != 0)
+            || (d[64..80] != layout[..16] || (!device.encrypted && d[80..].iter().any(|v| *v != 0)))
             || u32_at(d, 8) != device.product
-            || u32_at(d, 24) != 0
+            || u32_at(d, 24) != u32::from(device.encrypted)
             || u32_at(d, 28) as usize != image.len()
         {
             return Err(bad("invalid signed V3 descriptor"));
@@ -199,31 +231,54 @@ impl Artifact {
         if device.floor > 32 || arv < device.floor {
             return Err(bad("V3 anti-rollback floor rejects image"));
         }
-        if image[MANIFEST + 160..MANIFEST + MANIFEST_SIZE]
+        if image[manifest_offset + 160..manifest_offset + MANIFEST_SIZE]
             .iter()
             .any(|v| *v != 255)
         {
             return Err(bad("manifest padding must be FF"));
         }
         let mut hash = Sha256::new();
-        hash.update(&image[..MANIFEST]);
+        hash.update(&image[..manifest_offset]);
         hash.update([255; MANIFEST_SIZE]);
-        hash.update(&image[MANIFEST + MANIFEST_SIZE..]);
+        hash.update(&image[manifest_offset + MANIFEST_SIZE..]);
         let digest = hash.finalize();
         if digest[..] != d[32..64] {
             return Err(bad("V3 image SHA-256 mismatch"));
         }
-        let h = &image[0x1000..0x1030];
-        if &h[..2] != [0xbf, 0x10]
-            || !(0x90..=0x1000).contains(&u16_at(h, 2))
-            || u16_at(h, 8) >= 0xfe00
-            || h[11] != 1
-            || u32_at(h, 0x20) != 0x80003000
-            || u32_at(h, 0x28) != 0x80003000
-            || u32_at(h, 0x14) == 0
-            || u32_at(h, 0x14) as usize > image.len() - 0x3000
-        {
-            return Err(bad("invalid APP ROM header"));
+        if device.format == 3 {
+            let h = &image[0x1000..0x1030];
+            if &h[..2] != [0xbf, 0x10]
+                || !(0x90..=0x1000).contains(&u16_at(h, 2))
+                || u16_at(h, 8) >= 0xfe00
+                || h[11] != 1
+                || u32_at(h, 0x20) != 0x80003000
+                || u32_at(h, 0x28) != 0x80003000
+                || u32_at(h, 0x14) == 0
+                || u32_at(h, 0x14) as usize > image.len() - 0x3000
+            {
+                return Err(bad("invalid APP ROM header"));
+            }
+        } else if image[512..0x1000].iter().any(|v| *v != 255) {
+            return Err(bad("APP tail header padding must be FF"));
+        }
+        let wrap = wrapped.unwrap_or_default();
+        if device.encrypted {
+            if wrap.len() != 128
+                || &wrap[..4] != b"KWV3"
+                || u16_at(&wrap, 4) != 1
+                || u16_at(&wrap, 6) != 1
+                || u16_at(&wrap, 8) != 128
+                || u16_at(&wrap, 10) != 64
+                || u32_at(&wrap, 12) != 0
+                || wrap[16..36] != Sha256::digest(d)[..20]
+                || wrap[100..120].iter().any(|v| *v != 255)
+                || u32_at(&wrap, 120) != crc32fast::hash(&wrap[..120])
+                || u32_at(&wrap, 124) != u32::MAX
+            {
+                return Err(bad("invalid V3 key-wrap record"));
+            }
+        } else if !wrap.is_empty() {
+            return Err(bad("plaintext APP cannot carry key wrap"));
         }
         if meta.public_key.len() != 128 {
             return Err(bad("V3 public key must be x||y, 64 bytes"));
@@ -246,11 +301,12 @@ impl Artifact {
         key.verify_prehash(&transcript.finalize(), &signature)
             .map_err(|_| bad("V3 P-256 signature verification failed"))?;
         let id = Sha256::digest(d)[..20].try_into().unwrap();
-        let manifest = image[MANIFEST..MANIFEST + 160].to_vec();
+        let manifest = image[manifest_offset..manifest_offset + 160].to_vec();
         let image_sha256 = hex(&digest);
         Ok(Self {
             image,
             manifest,
+            wrap,
             id,
             device,
             source_sha256,
@@ -442,7 +498,9 @@ impl Session {
             total: 1,
             cancellable: false,
         });
-        self.command(PREPARE, &artifact.manifest, Duration::from_secs(10))?;
+        let mut prepare = artifact.manifest.clone();
+        prepare.extend_from_slice(&artifact.wrap);
+        self.command(PREPARE, &prepare, Duration::from_secs(10))?;
         for (i, data) in artifact.image.chunks(4096).enumerate() {
             if cancel.load(Ordering::SeqCst) {
                 return Ok(if i == 0 {

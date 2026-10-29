@@ -1586,8 +1586,8 @@ async fn classify_target(
             None,
             if valid { "enabled" } else { "unsupported" },
             Some("hpm_can_v3"),
-            Some(crate::hpm_can_profiles::EVK_PROFILE.to_owned()),
-            Some("HPM5300EVK / V3"),
+            Some(crate::hpm_can_profiles::profile(identity.product_code()).to_owned()),
+            Some(crate::hpm_can_profiles::name(identity.product_code())),
             if valid {
                 "Known HPM V3 target; select it to capture before choosing a signed package"
             } else {

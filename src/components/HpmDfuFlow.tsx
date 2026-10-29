@@ -106,7 +106,7 @@ export function HpmDfuFlow({ onBusyChange, mode = "usb", recoveryToken, recovery
         : await hpmDfuApi.probe();
       setDevice(found);
       message.success(copy.deviceRecognized);
-      if (found.security_mode === "production_confidential") {
+      if (found.protocol_version === 2 && found.security_mode === "production_confidential") {
         await prepareLatest();
       } else {
         setOnlineError(found.protocol_version === 3 ? copy.v3LocalOnly : copy.developmentLocalOnly);
@@ -305,7 +305,7 @@ export function HpmDfuFlow({ onBusyChange, mode = "usb", recoveryToken, recovery
                 }}
               />
               <Space wrap>
-                {device?.security_mode === "production_confidential" && (
+                {device?.protocol_version === 2 && device.security_mode === "production_confidential" && (
                   <Button
                     disabled={busy || probing || fetchingLatest || validating}
                     loading={fetchingLatest}
