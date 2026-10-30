@@ -656,13 +656,21 @@ mod tests {
         }
     }
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "writes a signed APP to an explicitly selected HPM EVK; set HPM_V3_LIVE_CAN and HPM_V3_LIVE_ARTIFACT"]
+    #[ignore = "writes a signed APP to an explicitly selected HPM target; set HPM_V3_LIVE_CAN and HPM_V3_LIVE_ARTIFACT"]
     async fn evk_live_capture_silent_wait_then_flash() {
         let spec = std::env::var("HPM_V3_LIVE_CAN").expect("explicit CAN interface");
         let bytes = std::fs::read(
             std::env::var("HPM_V3_LIVE_ARTIFACT").expect("explicit signed artifact path"),
         )
         .unwrap();
+        let product = std::env::var("HPM_V3_LIVE_PRODUCT")
+            .ok()
+            .map(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).unwrap())
+            .unwrap_or(crate::hpm_can_profiles::EVK_PRODUCT);
+        assert!(crate::hpm_can_profiles::known(crate::hpm_can_profiles::VENDOR, product));
+        let uid = std::env::var("HPM_V3_LIVE_UID")
+            .ok()
+            .map(|s| <[u8; 16]>::try_from(hex::decode(s).unwrap()).unwrap());
         let gate = crate::can_lease::CanTransportGate::default();
         let lease = gate
             .try_acquire(crate::can_lease::CanOwner::DfuUpdate)
@@ -679,8 +687,8 @@ mod tests {
             if assigned.is_some() { None } else { Some(31) },
             assigned,
             0x6865786d,
-            0x45564b33,
-            None,
+            product,
+            uid,
             Arc::new(AtomicBool::new(false)),
             None,
         )

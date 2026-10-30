@@ -18,7 +18,7 @@ GUI 持有捕获所用原生 session／USB interface／CAN lease；选择文件�
 - V3的`bl_version==0x0200`从INFO读取实际Product、UID、capabilities、安全模式与布局，不按版本猜产品。
 - 兼容旧`hpm-bl-ota/3`（app0.bin完整槽，manifest2000/入口3000）及新`hpm-bl-ota/4`（app.bin tail，manifest物理3000/入口4000）。max_format3/4必须与文件精确匹配，格式4还核对caps bit8和明确布局，擦写前拒绝跨布局。
 - 检查ZIP唯一成员/名称/限长、meta、digest、manifest/padding、产品/硬件/ARV、P-256签名和目标公钥指纹；旧3解析及ROM检查保留。格式4的前12 KiB是制造资产，不由升级包修复。
-- 格式4加密包携带128 B opaque key_wrap.bin；GUI只核对公开结构/CRC/绑定，设备解封并核对签名覆盖的密钥材料承诺。目标须报告EXIP升级能力且编码匹配；不降级成明文。GUI不持有wrap-key或DEK/nonce，不引用旧gs_can R2在线profile；V3当前只用本地文件。完整加密实板量产验收仍待完成。
+- 格式4加密包携带128 B opaque key_wrap.bin；GUI只核对公开结构/CRC/绑定，设备解封并核对签名覆盖的密钥材料承诺。目标须报告EXIP升级能力且编码匹配；不降级成明文。GUI不持有wrap-key或DEK/nonce，不引用旧gs_can R2在线profile；V3当前只用本地文件。10-30 Linux单板加密CAN已通过；自动制造量产配方和其他平台仍待验收。
 
 V3 执行 `PREPARE → WRITE → COMMIT → JUMP`；擦写前校验签名和兼容范围。WRITE 命令之间可取消，COMMIT／JUMP 等待完整应答。GUI 区分 JUMP ACK 与 APP 健康确认，当前没有通用 APP 健康通道。
 
@@ -36,7 +36,7 @@ V3 执行 `PREPARE → WRITE → COMMIT → JUMP`；擦写前校验签名和兼�
 
 复用 `canopen-sdo` 的标准 segmented SDO，每个 data segment 最多承载 7 字节；SDO 每步有 timeout，整个 envelope 共用截止时间。ACK 丢失时仅重试完整 envelope／相同 request ID，设备缓存避免重复擦除。上传应答在分配 buffer 前检查 size≤136。目标掉电后的硬件 TX 队列取消仍取决于适配器，不能由软件 timeout 推断已取消硬件重发。
 
-格式4加密的128字节opaque key-wrap走同一 DOMAIN：128 字节本身需要 19 个 SDO 数据 segment；完整 PREPARE（descriptor96 + signature64 + wrap128 + session12 + envelope8）共 308 字节，需要 44 段，另加 initiate／ACK。加密路径已接入，完整EXIP启动/交接及永久密钥保护仍待实板验收；不复用旧版独立WRITE_KN_DATA opcode。
+格式4加密的128字节opaque key-wrap走同一 DOMAIN：128 字节本身需要 19 个 SDO 数据 segment；完整 PREPARE（descriptor96 + signature64 + wrap128 + session12 + envelope8）共 308 字节，需要 44 段，另加 initiate／ACK。加密路径已接入，Linux单板已通过OTP强制EXIP/交接、永久密钥保护及真正冷启动；不复用旧版独立WRITE_KN_DATA opcode。
 
 ## 验证与平台边界
 
@@ -50,4 +50,6 @@ Rust 核心回归：`cargo test --offline --manifest-path src-tauri/Cargo.toml -
 
 USB完整合法PING/INFO/STATUS或成功CLAIM即选定USB；枚举/半包/无效命令不算。CAN的LSS/1018/INFO仅发现，成功SDO CLAIM才选定CAN，另一接口返回BUSY。CLAIM后无自动退出，RELEASE不跨接口接管。BL整个服务期间保持EXIP可配置，最终清理并在跳APP前锁；JUMP直接交接，不强制额外复位。新完整请求会取消尚未发送完应答的旧JUMP/REBOOT。
 
-Linux IMU已通过format4明文Classic CAN全量升级、首扇区中断恢复、旧schema/坏签名拒绝、延迟JUMP取消、无额外复位及真实APP健康确认。新格式USB/双接口实板、完整加密交接、多设备及macOS/Windows仍待验收；早期EVK USB记录不能替代新布局结果。
+Linux IMU已通过format4明文Classic CAN全量升级、首扇区中断恢复、旧schema/坏签名拒绝、延迟JUMP取消、无额外复位及真实APP健康确认。10-30新IMU已通过完整加密交接与冷启动；新格式USB/双接口实板、多设备及macOS/Windows仍待验收；早期EVK USB记录不能替代新布局结果。
+
+2026-10-30：`hpm_v3_can`同一Rust后端在Linux通过新2号IMU的format4加密完整升级，显式绑定bimu产品和完整UID、静默等待10秒后COMMIT/JUMP；独立UART观测APP EXIP guard与健康CONFIRMED。此项调用忽略的live硬件测试，未运行完整Tauri交互，也不是macOS/Windows结果。测试可用`HPM_V3_LIVE_PRODUCT`和`HPM_V3_LIVE_UID`指定已知目标，默认仍为EVK；只在明确选择已授权实板时运行。
