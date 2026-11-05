@@ -35,7 +35,12 @@ export function ImuWorkspace({
   useEffect(() => {
     if (selected && !locked) setRetained(selected);
   }, [selected, locked]);
-  const device = locked ? retained : selected;
+  const device = locked
+    ? retained
+    : (selected ??
+      (retained && retained.node_id === node
+        ? { ...retained, online: false }
+        : undefined));
   return (
     <Space
       direction="vertical"
