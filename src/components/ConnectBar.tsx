@@ -30,6 +30,7 @@ export function ConnectBar({
   devices,
   disconnectDisabled = false,
   damiao = false,
+  defaultDataBitrate = 5_000_000,
 }: {
   connected: boolean;
   onChange: (connected: boolean) => void;
@@ -37,12 +38,13 @@ export function ConnectBar({
   devices: MotorInfo[];
   disconnectDisabled?: boolean;
   damiao?: boolean;
+  defaultDataBitrate?: number;
 }) {
   const { message } = App.useApp();
   const { t, lang } = useI18n();
   const [iface, setIface] = useState(defaultIface);
   const [ourNid, setOurNid] = useState(DEFAULT_HOST_NID);
-  const [dataBitrate, setDataBitrate] = useState(5_000_000);
+  const [dataBitrate, setDataBitrate] = useState(defaultDataBitrate);
   const [damiaoBitrate, setDamiaoBitrate] = useState(1_000_000);
   const [connectionInfo, setConnectionInfo] = useState<ConnectionInfo | null>(null);
   const [busy, setBusy] = useState(false);

@@ -22,6 +22,7 @@ members = [
 resolver = "2"
 
 [build-dependencies]
+cc = "1"
 tauri-build = { version = "2", features = [] }
 prost-build = "0.13"
 protoc-bin-vendored = "3"   # 自带 protoc,免系统安装

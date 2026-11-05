@@ -402,6 +402,9 @@ async fn disconnect_v1_4_locked(state: &AppState, stop_lift: bool) -> CmdResult<
     if state.smartknob.lock().await.is_some() {
         stop_active_smartknob(state).await?;
     }
+    if let Some(app) = state.bimu.lock().await.take() {
+        app.stop().await;
+    }
     if let Some(app) = state.imu.lock().await.take() {
         app.stop().await;
     }
@@ -2665,6 +2668,130 @@ pub async fn imu_yaw_reset(state: State<'_, AppState>) -> CmdResult<()> {
         .as_ref()
         .ok_or_else(|| "IMU not running".to_string())?;
     app.yaw_reset().await.map_err(err)
+}
+
+// Independent HPM bimu workspace. The operation gate serializes setup with disconnect.
+#[tauri::command]
+pub async fn bimu_start(
+    state: State<'_, AppState>,
+    nid: u8,
+    serial: u32,
+    period_ms: u32,
+) -> CmdResult<crate::bimu::View> {
+    let _operation = state.device_settings_operation.acquire().await;
+    let mut guard = state.bimu.lock().await;
+    if guard.is_some() {
+        return Err("Stop the current IMU session first".into());
+    }
+    if state.imu.lock().await.is_some() {
+        return Err("Legacy IMU session is active".into());
+    }
+    let mgr = manager(&state).await?;
+    let known = mgr
+        .list()
+        .into_iter()
+        .find(|d| d.node_id == nid && d.online)
+        .ok_or_else(|| "Wait for a live IMU heartbeat and identity".to_string())?;
+    // Discovery caches 1018 before its CAN-configuration SDO sequence ends.
+    // Do not overlap that sequence with the direct PDO client on this node.
+    if matches!(
+        known.can_config,
+        hex_motor::types::DeviceCanConfigStatus::Pending
+    ) {
+        return Err("Device identification is still in progress; retry after discovery finishes".into());
+    }
+    let bus = mgr.bus();
+    let session = crate::bimu::Session::start(bus, nid, serial, period_ms)
+        .await
+        .map_err(err)?;
+    let view = session.view();
+    *guard = Some(session);
+    Ok(view)
+}
+
+#[tauri::command]
+pub async fn bimu_stop(state: State<'_, AppState>, session_id: u64) -> CmdResult<()> {
+    let mut guard = state.bimu.lock().await;
+    // An old component's asynchronous cleanup must not stop a newer session.
+    if guard.as_ref().is_some_and(|s| s.id == session_id) {
+        if let Some(s) = guard.take() {
+            if let Ok(csv) = s.csv() {
+                *state.bimu_last_csv.lock().await = Some((s.id, s.view().node_id, csv));
+            }
+            s.stop().await;
+        }
+    }
+    Ok(())
+}
+
+fn bimu_session(guard: &Option<crate::bimu::Session>, id: u64) -> CmdResult<&crate::bimu::Session> {
+    guard
+        .as_ref()
+        .filter(|s| s.id == id)
+        .ok_or_else(|| "IMU session ended; start acquisition again".into())
+}
+#[tauri::command]
+pub async fn bimu_get_state(
+    state: State<'_, AppState>,
+    session_id: u64,
+) -> CmdResult<crate::bimu::View> {
+    Ok(bimu_session(&*state.bimu.lock().await, session_id)?.view())
+}
+#[tauri::command]
+pub async fn bimu_calibrate(state: State<'_, AppState>, session_id: u64) -> CmdResult<()> {
+    bimu_session(&*state.bimu.lock().await, session_id)?
+        .calibrate()
+        .map_err(err)
+}
+#[tauri::command]
+pub async fn bimu_zero(state: State<'_, AppState>, session_id: u64) -> CmdResult<()> {
+    bimu_session(&*state.bimu.lock().await, session_id)?
+        .zero()
+        .map_err(err)
+}
+#[tauri::command]
+pub async fn bimu_export_csv(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    session_id: u64,
+) -> CmdResult<String> {
+    use tauri::Manager;
+    let (csv, node) = {
+        let guard = state.bimu.lock().await;
+        if let Some(session) = guard.as_ref().filter(|s| s.id == session_id) {
+            (session.csv().map_err(err)?, session.view().node_id)
+        } else {
+            let archive = state.bimu_last_csv.lock().await;
+            let (_, node, csv) = archive
+                .as_ref()
+                .filter(|(id, _, _)| *id == session_id)
+                .ok_or_else(|| "No capture for this session".to_string())?;
+            (csv.clone(), *node)
+        }
+    };
+    let directory = app
+        .path()
+        .app_local_data_dir()
+        .map_err(err)?
+        .join("captures");
+    tokio::task::spawn_blocking(move || {
+        use std::io::Write;
+        std::fs::create_dir_all(&directory).map_err(err)?;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(err)?
+            .as_nanos();
+        let path = directory.join(format!("bimu-{node:02X}-{stamp}.csv"));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(err)?;
+        file.write_all(csv.as_bytes()).map_err(err)?;
+        Ok(path.to_string_lossy().into_owned())
+    })
+    .await
+    .map_err(err)?
 }
 
 // ───────────────────────────── CAN Analyzer ─────────────────────────────

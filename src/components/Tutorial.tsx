@@ -369,6 +369,11 @@ const AUTHENTICITY_SLIDES: Slide[] = [
 export const TUTORIALS: Record<string, Slide[]> = {
   home: HOME_SLIDES,
   control: CONTROL_SLIDES,
+  imu: [
+    { title: { en: "1 · Connect and select", zh: "1 · 连接并选择" }, body: { en: "Use CAN-FD at 1M / 4M for HPM bimu. Only known IMUs appear; identity and hardware are checked again before any setup writes.", zh: "HPM bimu 使用 CAN-FD 1M / 4M。列表只显示已知 IMU，配置写入前再次核对身份和硬件版本。" } },
+    { title: { en: "2 · Configure and compare", zh: "2 · 配置与对比" }, body: { en: "Configure & acquire maps raw PDO1, SFLP PDO2 and 64-byte diagnostic PDO3 in RAM. Hold still for host bias calibration, then zero both poses. Both algorithms have relative yaw; neither fuses the magnetometer.", zh: "「配置并开始采集」在 RAM 中设置原始 PDO1、SFLP PDO2 和 64 字节诊断 PDO3。静止校准电脑端零偏，再同时归零。两套算法均为相对航向，不融合地磁。" } },
+    { title: { en: "3 · Inspect and export", zh: "3 · 检查和导出" }, body: { en: "Inspect quaternions, Euler angles, nine-axis charts, gravity, bias and diagnostics. Export saves the latest 60 seconds at full RX rate to a local CSV. Stopping only ends host capture; RAM mappings remain until the device resets.", zh: "查看四元数、欧拉角、九轴曲线、重力、零偏和诊断；CSV 保存最近 60 秒的完整接收采样。停止只结束电脑采集，RAM 映射保留到设备复位。" } },
+  ],
   settings: SETTINGS_SLIDES,
   hopea3: placeholderSlides("hopea3"),
   lift: LIFT_SLIDES,

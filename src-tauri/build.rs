@@ -1,4 +1,12 @@
 fn main() {
+    cc::Build::new()
+        .include("vendor/fusion")
+        .file("vendor/fusion/FusionAhrs.c")
+        .file("src/bimu_fusion.c")
+        .std("c11")
+        .compile("bimu_fusion");
+    println!("cargo:rerun-if-changed=vendor/fusion");
+    println!("cargo:rerun-if-changed=src/bimu_fusion.c");
     // 编译共享 proto 契约(Base(Zenoh) 用)。默认引用兄弟仓库,可用 ROBOT_PROTO_DIR 覆盖。
     if std::env::var_os("PROTOC").is_none() {
         if let Ok(p) = protoc_bin_vendored::protoc_bin_path() {

@@ -302,6 +302,7 @@ On launch you pick a tool (extensible for future utilities like zero-point
 setting). The choice is made *before* connecting, which lets each tool open the
 bus with the right settings:
 
+- **IMU** — independent HPM bimu workspace: dual host x-io / chip SFLP 3D poses, quaternions/Euler charts, raw nine-axis data, 64-byte diagnostic PDO3, host calibration/common zero and full-rate recent CSV. See [IMU workspace](docs/imu-workspace.md) for profiles, validity and validation limits.
 - **Motor Control** — everything above. Broadcasts our heartbeat (the motor's
   `0x1016` consumer needs it).
 - **Product Authenticity** — a public, always-visible verification and

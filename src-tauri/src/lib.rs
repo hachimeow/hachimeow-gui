@@ -6,6 +6,7 @@
 mod analyzer;
 mod authenticity;
 mod backend;
+mod bimu;
 mod calibration_transport;
 mod calibration_update;
 mod can_lease;
@@ -21,9 +22,9 @@ mod diag;
 mod dto;
 mod friction_calibration;
 mod hopea3;
+mod hpm_can_profiles;
 mod hpm_dfu;
 mod hpm_v3_can;
-mod hpm_can_profiles;
 mod imu;
 mod lift;
 mod lift_commission;
@@ -374,6 +375,12 @@ pub fn run() {
             commands::smartknob_get_state,
             commands::smartknob_set_custom_config,
             commands::smartknob_set_telemetry,
+            commands::bimu_start,
+            commands::bimu_stop,
+            commands::bimu_get_state,
+            commands::bimu_calibrate,
+            commands::bimu_zero,
+            commands::bimu_export_csv,
             commands::imu_start,
             commands::imu_stop,
             commands::imu_get_state,

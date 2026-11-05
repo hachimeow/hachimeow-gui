@@ -9,6 +9,7 @@ import { ConnectBar } from "./components/ConnectBar";
 import { Sidebar } from "./components/Sidebar";
 import { MotorDetail } from "./components/MotorDetail";
 import { MeowMotorPanel } from "./components/MeowMotorPanel";
+import { ImuWorkspace } from "./components/ImuWorkspace";
 import { ImuPanel } from "./components/ImuPanel";
 import { DeviceSettingsTool } from "./components/DeviceSettingsTool";
 import { MotorFrictionCalibrationPanel } from "./components/MotorFrictionCalibrationPanel";
@@ -33,6 +34,7 @@ import type { MotorInfo } from "./types";
 import "./App.css";
 
 type Tool =
+  | "imu"
   | "control"
   | "settings"
   | "hopea3"
@@ -72,6 +74,7 @@ export default function App() {
   // Device Settings reports every config/preset/read transaction, including
   // the one-shot automatic position reads. Keep navigation and disconnect
   // locked until the backend command has actually returned.
+  const [imuBusy, setImuBusy] = useState(false);
   const [settingsBusy, setSettingsBusy] = useState(false);
   const [damiaoBusy, setDamiaoBusy] = useState(false);
   const [calibrationBusy, setCalibrationBusy] = useState(false);
@@ -140,6 +143,10 @@ export default function App() {
   }, []);
 
   const switchTool = useCallback(async () => {
+    if (tool === "imu" && imuBusy) {
+      message.warning(t("settingsBusyLeave"));
+      return;
+    }
     if (tool === "damiao" && damiaoBusy) {
       message.warning(t("settingsBusyLeave"));
       return;
@@ -179,7 +186,7 @@ export default function App() {
     setDevices([]);
     setTutorialOpen(false);
     setTool(null);
-  }, [calibrationBusy, calibrationUpdateBusy, damiaoBusy, dfuBusy, message, settingsBusy, t, tool]);
+  }, [imuBusy, calibrationBusy, calibrationUpdateBusy, damiaoBusy, dfuBusy, message, settingsBusy, t, tool]);
 
   const onToggleLog = useCallback(
     async (nid: number, on: boolean, meowMotor = false) => {
@@ -210,6 +217,7 @@ export default function App() {
 
   const selected = devices.find((d) => d.node_id === selectedNid) ?? null;
   const toolMeta = {
+    imu: { title: t("toolImu"), desc: t("toolImuDesc") },
     control: { title: t("toolControl"), desc: t("toolControlDesc") },
     settings: { title: t("toolSettings"), desc: t("toolSettingsDesc") },
     hopea3: { title: t("toolHopeA3"), desc: t("toolHopeA3Desc") },
@@ -243,6 +251,7 @@ export default function App() {
   // hopea3 / smartknob / zenoh / arm / canalyzer 都是整屏面板;zenoh/arm 走 Zenoh,
   // canalyzer 自带总线连接,都不使用顶栏的电机 ConnectBar。
   const showSidebar =
+    tool !== "imu" &&
     tool !== "console" &&
     tool !== "hopea3" &&
     tool !== "lift" &&
@@ -277,6 +286,7 @@ export default function App() {
             size="small"
             disabled={
               (tool === "dfu" && dfuBusy) ||
+              (tool === "imu" && imuBusy) ||
               (tool === "damiao" && damiaoBusy) ||
               (tool === "settings" && settingsBusy) ||
               ((tool === "calibration" || tool === "torqueCalibration") && calibrationBusy)
@@ -306,12 +316,14 @@ export default function App() {
           <section className="app-command-dock" aria-label={t("connectionDock")}>
             <div className="app-command-dock__label">{t("connectionDock")}</div>
             <ConnectBar
+              defaultDataBitrate={tool === "imu" ? 4_000_000 : 5_000_000}
               damiao={tool === "damiao"}
               connected={connected}
               onChange={onConnChange}
               broadcastHeartbeat={needsHeartbeat}
               devices={devices}
               disconnectDisabled={
+                (tool === "imu" && imuBusy) ||
                 (tool === "damiao" && damiaoBusy) ||
                 (tool === "settings" && settingsBusy) ||
                 ((tool === "calibration" || tool === "torqueCalibration") && calibrationBusy)
@@ -336,7 +348,9 @@ export default function App() {
         )}
         <Layout.Content className="app-content">
           {tool === "control" && devices.filter(d => d.online && ["cia402_motor", "meow_motor"].includes(d.device_type) && isReservedCanNode(d.node_id)).map(d => <Alert key={`reserved-${d.node_id}`} type="error" showIcon message={reservedCanNodeMessage(lang, d.node_id)} style={{ marginBottom: 12 }} />)}
-          {tool === "console" ? (
+          {tool === "imu" ? (
+            <ImuWorkspace connected={connected} devices={devices} onBusyChange={setImuBusy} />
+          ) : tool === "console" ? (
             <RobotConsole />
           ) : tool === "hopea3" ? (
             <Hopea3Panel connected={connected} />
@@ -493,7 +507,7 @@ function ToolPicker({ onPick }: { onPick: (t: Tool) => void }) {
           <p>{t("toolPickerLead")}</p>
         </header>
 
-        <ToolSection title={t("catMotorControl")} hint={t("catMotorControlHint")}>
+        <ToolSection title={t("catDeviceApps")} hint={t("catDeviceAppsHint")}>
           <ToolCard
             title={t("toolControl")}
             desc={t("toolControlDesc")}
@@ -501,6 +515,7 @@ function ToolPicker({ onPick }: { onPick: (t: Tool) => void }) {
             accent="blue"
             onClick={() => onPick("control")}
           />
+          <ToolCard title={t("toolImu")} desc={t("toolImuDesc")} tag="9-axis · Fusion" accent="green" onClick={() => onPick("imu")} />
         </ToolSection>
 
         <ToolSection title={t("catRawCanApp")} hint={t("catRawCanAppHint")}>

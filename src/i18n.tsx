@@ -8,6 +8,10 @@ export type Lang = "en" | "zh";
 type Entry = { en: string; zh: string };
 
 const STRINGS = {
+  toolImu: { en: "IMU", zh: "IMU" },
+  toolImuDesc: { en: "Dual 3D poses, host / chip fusion, raw nine-axis data and PDO diagnostics.", zh: "双 3D 姿态、电脑 / 片上融合对比、原始九轴与 PDO 诊断。" },
+  catDeviceApps: { en: "Device Applications", zh: "设备应用" },
+  catDeviceAppsHint: { en: "Independent motor and IMU workspaces on CAN.", zh: "通过 CAN 使用独立的电机或 IMU 工作区。" },
   // ConnectBar
   bus: { en: "Bus", zh: "总线" },
   ourNid: { en: "Our NID", zh: "本机 NID" },
