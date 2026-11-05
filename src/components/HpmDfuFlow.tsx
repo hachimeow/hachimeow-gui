@@ -1,3 +1,5 @@
+import { FirmwareSourceWarning } from "./FirmwareSourceWarning";
+import { firmwareSourceCopy, isOfficialFirmwareSource } from "../firmwareSource";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Alert,
@@ -23,16 +25,16 @@ import {
   type HpmDfuStage,
 } from "../dfuApi";
 import { useI18n } from "../i18n";
-import { hpmCanCaptureOptions } from "../hpmV3";
+import { hpmCanCaptureOptions, hpmRecoveryIdentity } from "../hpmV3";
 import "./DfuPanel.css";
 
 
 const MAX_FRONTEND_FILE_SIZE = 2 * 1024 * 1024;
 
-export function HpmDfuFlow({ onBusyChange, mode = "usb", recoveryToken, recoverySpec, selectedNode }: {
+export function HpmDfuFlow({ onBusyChange, mode = "usb", recoveryToken, recoverySpec, recoveryProfile, selectedNode }: {
   onBusyChange: (busy: boolean) => void;
   mode?: "usb" | "selected-can" | "recovery-can";
-  recoveryToken?: string; recoverySpec?: string; selectedNode?: number;
+  recoveryToken?: string; recoverySpec?: string; recoveryProfile?: { vendor: number; product: number }; selectedNode?: number;
 }) {
   const { lang } = useI18n();
   const { message, modal } = AntdApp.useApp();
@@ -42,8 +44,11 @@ export function HpmDfuFlow({ onBusyChange, mode = "usb", recoveryToken, recovery
   const [canFields, setCanFields] = useState({
     spec: recoverySpec ?? (navigator.userAgent.includes("Linux") ? "can0" : "gs_usb0"),
     unconfigured: false, node: "31", assignedNode: "31",
-    vendor: "0x6865786D", product: "0x45564B33", uid: "",
+    ...hpmRecoveryIdentity(recoveryProfile), uid: "",
   });
+  useEffect(() => {
+    if (recoveryProfile) setCanFields(fields => ({ ...fields, ...hpmRecoveryIdentity(recoveryProfile) }));
+  }, [recoveryProfile?.vendor, recoveryProfile?.product]);
   const [validating, setValidating] = useState(false);
   const [probing, setProbing] = useState(false);
   const [fetchingLatest, setFetchingLatest] = useState(false);
@@ -177,8 +182,9 @@ export function HpmDfuFlow({ onBusyChange, mode = "usb", recoveryToken, recovery
     if (!prepared) return;
     modal.confirm({
       title: copy.confirmTitle,
-      content: prepared.device.protocol_version === 3 ? copy.v3ConfirmBody : copy.confirmBody,
-      okText: copy.startUpgrade,
+      content: <Space direction="vertical"><FirmwareSourceWarning source={prepared.artifact_source} lang={lang} /><Typography.Text>{prepared.device.protocol_version === 3 ? copy.v3ConfirmBody : copy.confirmBody}</Typography.Text></Space>,
+      okText: isOfficialFirmwareSource(prepared.artifact_source) ? copy.startUpgrade : firmwareSourceCopy(lang).proceed,
+      autoFocusButton: "cancel",
       cancelText: copy.goBack,
       okButtonProps: { danger: true },
       onOk: () => {
@@ -223,8 +229,8 @@ export function HpmDfuFlow({ onBusyChange, mode = "usb", recoveryToken, recovery
                   <label>{canFields.unconfigured ? copy.freeNode : "Node-ID"}<Input value={canFields.unconfigured ? canFields.assignedNode : canFields.node} disabled={!!device || probing || busy}
                     onChange={e => setCanFields({ ...canFields, [canFields.unconfigured ? "assignedNode" : "node"]: e.target.value })} /></label>
                   {canFields.unconfigured && <>
-                    <label>LSS Vendor-ID<Input value={canFields.vendor} disabled={!!device || probing || busy} onChange={e => setCanFields({ ...canFields, vendor: e.target.value })} /></label>
-                    <label>LSS Product-Code (EVK3: 0x45564B33)<Input value={canFields.product} disabled={!!device || probing || busy} onChange={e => setCanFields({ ...canFields, product: e.target.value })} /></label>
+                    <label>LSS Vendor-ID<Input value={canFields.vendor} disabled={!!recoveryProfile || !!device || probing || busy} onChange={e => setCanFields({ ...canFields, vendor: e.target.value })} /></label>
+                    <label>LSS Product-Code (EVK3: 0x45564B33)<Input value={canFields.product} disabled={!!recoveryProfile || !!device || probing || busy} onChange={e => setCanFields({ ...canFields, product: e.target.value })} /></label>
                   </>}
                   <label>{copy.optionalUid}<Input value={canFields.uid} disabled={!!device || probing || busy} onChange={e => setCanFields({ ...canFields, uid: e.target.value })} /></label>
                 </Space>
@@ -326,7 +332,7 @@ export function HpmDfuFlow({ onBusyChange, mode = "usb", recoveryToken, recovery
                   </Typography.Text>
                 )}
               </Space>
-              {prepared && <ArtifactDetails prepared={prepared} copy={copy} />}
+              {prepared && <><FirmwareSourceWarning source={prepared.artifact_source} lang={lang} /><ArtifactDetails prepared={prepared} copy={copy} /></>}
             </Space>
           </Card>
 
@@ -404,7 +410,7 @@ function DeviceDetails({
       <Space wrap>
         <Tag color="green">{v3 ? `HPM V3 · ${device.transport.toUpperCase()}${device.node_id ? ` #${device.node_id}` : ""}` : copy.knownProduct}</Tag>
         <Tag color={protectedDevice ? "red" : "gold"}>
-          {protectedDevice ? copy.protectedMode : v3 ? copy.signedPlaintext : copy.developmentMode}
+          {protectedDevice ? copy.protectedMode : v3 ? device.security_mode === "open_plaintext" ? "OPEN · user OTA" : copy.signedPlaintext : copy.developmentMode}
         </Tag>
       </Space>
       <Descriptions size="small" column={1} className="dfu-descriptions">
@@ -473,6 +479,7 @@ function ArtifactDetails({
             {prepared.release_version} · {copy.notAntiRollback}
           </Descriptions.Item>
         )}
+        {prepared.signature_state && <Descriptions.Item label="Authentication">{prepared.signature_state === "unsigned_open" ? "OPEN · unsigned" : prepared.signature_state === "package_signature_verified" ? "OPEN · package signature (user key allowed)" : prepared.signature_state === "product_root_verified" ? "Package signature checked · device key fingerprint matched" : "Legacy"}</Descriptions.Item>}
         <Descriptions.Item label={copy.fileSha}>
           <Typography.Text copyable={{ text: prepared.source_sha256 }}>
             {shortHash(prepared.source_sha256)}
@@ -494,7 +501,7 @@ function ArtifactDetails({
         )}
         {prepared.app_arv != null && (
           <Descriptions.Item label="app_arv">
-            {prepared.app_arv} · {prepared.app_arv_state === "signature_verified_enforced" ? copy.enforced : copy.metadataOnly}
+            {prepared.app_arv} · {["signature_verified_enforced", "integrity_checked_enforced"].includes(prepared.app_arv_state) ? copy.enforced : copy.metadataOnly}
           </Descriptions.Item>
         )}
       </Descriptions>

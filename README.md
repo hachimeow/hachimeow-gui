@@ -441,3 +441,5 @@ The GUI ships two backends: `socketcan` (Linux) and `gs_usb` (candleLight
 over USB, CAN-FD, cross-platform), selected by the interface string. Adding
 another backend is contained to `src-tauri/src/backend.rs` — add an arm to
 `open_bus` returning an `Arc<dyn CanBus>`; nothing else in the GUI changes.
+
+Fully OPEN HPM targets advertise the unrestricted plaintext capability and accept user-created unsigned or independently signed format4 packages. Local/non-Cloudflare firmware always shows a source warning and an explicit proceed action; protected targets retain their signature and encoding checks. The warning also applies to local STM32/motor recovery paths. See [OPEN OTA policy](docs/open-ota-policy.md).

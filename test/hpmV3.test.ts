@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { hpmCanCaptureOptions } from "../src/hpmV3.ts";
+import { hpmCanCaptureOptions, hpmRecoveryIdentity } from "../src/hpmV3.ts";
 const fields = { spec: " can0 ", unconfigured: false, node: "31", assignedNode: "32", vendor: "0x6865786D", product: "0x45564B33", uid: "" };
 test("configured HPM capture targets one node without requesting LSS writes", () => {
   const o = hpmCanCaptureOptions(fields);
@@ -17,4 +17,11 @@ test("capture rejects invalid interface, address, and truncated target UID", () 
   assert.throws(() => hpmCanCaptureOptions({ ...fields, node: "0" }));
   assert.throws(() => hpmCanCaptureOptions({ ...fields, uid: "0102" }));
   assert.equal(hpmCanCaptureOptions({ ...fields, uid: "01".repeat(16) }).uid, "01".repeat(16));
+});
+
+
+test("recovery uses the explicitly selected product instead of the EVK default", () => {
+  const identity=hpmRecoveryIdentity({vendor:0x6865786d,product:0x62696d75});
+  assert.equal(identity.product,"0x62696D75");
+  assert.equal(hpmCanCaptureOptions({...fields,...identity,unconfigured:true}).product,0x62696d75);
 });

@@ -38,3 +38,11 @@ export function hpmCanCaptureOptions(fields: HpmCanCaptureFields) {
     uid: uid || null,
   };
 }
+
+
+export function hpmRecoveryIdentity(profile?: { vendor: number; product: number }) {
+  return {
+    vendor: `0x${(profile?.vendor ?? 0x6865786d).toString(16).toUpperCase()}`,
+    product: `0x${(profile?.product ?? 0x45564b33).toString(16).toUpperCase()}`,
+  };
+}

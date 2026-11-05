@@ -191,6 +191,8 @@ impl DeviceDto {
                 "v3_encrypted_unsupported"
             } else if i.encrypted {
                 "production_confidential"
+            } else if i.capabilities & v3::CAP_OPEN != 0 {
+                "open_plaintext"
             } else {
                 "signed_plaintext"
             },
@@ -212,6 +214,7 @@ pub struct PreparedDto {
     token: String,
     device: DeviceDto,
     artifact_kind: &'static str,
+    signature_state: &'static str,
     source_sha256: String,
     wire_image_sha256: String,
     source_size: usize,
@@ -238,6 +241,7 @@ impl PreparedDto {
                 ArtifactKind::DevelopmentRaw => "development_raw",
                 ArtifactKind::LegacyHpmOtaV2 => "legacy_hpmota_v2",
             },
+            signature_state: "legacy",
             source_sha256: s.source_sha256_hex.clone(),
             wire_image_sha256: s.wire_image_sha256_hex.clone(),
             source_size: s.source_size,
@@ -258,14 +262,15 @@ impl PreparedDto {
         Self {
             token,
             device: DeviceDto::v3(a.device(), node),
-            artifact_kind: "signed_hpmota_v3",
+            artifact_kind: if a.signed { "signed_hpmota_v3" } else { "open_hpmota_v3" },
+            signature_state: if !a.signed { "unsigned_open" } else if a.device().capabilities & v3::CAP_OPEN != 0 { "package_signature_verified" } else { "product_root_verified" },
             source_sha256: a.source_sha256.clone(),
             wire_image_sha256: hex::encode(Sha256::digest(a.image())),
             source_size: a.source_size,
             wire_image_size: a.image().len(),
             erase_size: a.image().len(),
             app_arv: Some(a.arv),
-            app_arv_state: "signature_verified_enforced",
+            app_arv_state: if a.device().capabilities & v3::CAP_OPEN != 0 { "integrity_checked_enforced" } else { "signature_verified_enforced" },
             pack_tool_version: None,
             artifact_source: "local",
             release_version: None,

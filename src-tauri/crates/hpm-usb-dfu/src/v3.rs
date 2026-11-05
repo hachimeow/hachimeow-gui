@@ -17,6 +17,7 @@ pub const CAP_CAN: u32 = 2;
 pub const CAP_PLAINTEXT: u32 = 4;
 pub const CAP_CLAIM: u32 = 8;
 pub const CAP_TRIAL: u32 = 16;
+pub const CAP_OPEN: u32 = 128;
 pub const CLAIM: u8 = 0x30;
 pub const RELEASE: u8 = 0x31;
 pub const KEEPALIVE: u8 = 0x32;
@@ -65,7 +66,8 @@ pub fn parse_info(b: &[u8]) -> Result<DeviceInfo> {
     if caps & (CAP_CLAIM | CAP_TRIAL) != (CAP_CLAIM | CAP_TRIAL) {
         return Err(protocol("missing V3 capture/trial capabilities"));
     }
-    if b[26] > 1
+    if (caps & CAP_OPEN != 0 && (b[52] != 0 || u16_at(b, 68) != 4))
+        || b[26] > 1
         || b[52] > 1
         || b[27] != 0
         || b[53..56].iter().any(|v| *v != 0)
@@ -116,6 +118,7 @@ pub struct Artifact {
     pub image_sha256: String,
     pub source_size: usize,
     pub arv: u32,
+    pub signed: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -280,26 +283,37 @@ impl Artifact {
         } else if !wrap.is_empty() {
             return Err(bad("plaintext APP cannot carry key wrap"));
         }
-        if meta.public_key.len() != 128 {
-            return Err(bad("V3 public key must be x||y, 64 bytes"));
+        let open = device.format == 4 && !device.encrypted && device.capabilities & CAP_OPEN != 0;
+        let signed = !meta.public_key.is_empty();
+        if !signed {
+            if !open || sig.iter().any(|v| *v != 0) {
+                return Err(bad(
+                    "Unsigned firmware requires a fully OPEN target and a zero signature",
+                ));
+            }
+        } else {
+            if meta.public_key.len() != 128 {
+                return Err(bad("V3 public key must be x||y, 64 bytes"));
+            }
+            let mut pk = vec![4u8];
+            for pair in meta.public_key.as_bytes().chunks_exact(2) {
+                let s = std::str::from_utf8(pair).map_err(|_| bad("public key is not hex"))?;
+                pk.push(u8::from_str_radix(s, 16).map_err(|_| bad("public key is not hex"))?);
+            }
+            if !open && crc32fast::hash(&pk[1..]) != device.pubkey_fingerprint {
+                return Err(bad("V3 signing key fingerprint differs from device"));
+            }
+            let key =
+                VerifyingKey::from_sec1_bytes(&pk).map_err(|_| bad("invalid P-256 public key"))?;
+            let signature =
+                Signature::from_slice(sig).map_err(|_| bad("invalid P-256 signature"))?;
+            let mut transcript = Sha256::new();
+            transcript.update(b"hexmeow-hpmota/3");
+            transcript.update(d);
+            transcript.update(digest);
+            key.verify_prehash(&transcript.finalize(), &signature)
+                .map_err(|_| bad("V3 P-256 signature verification failed"))?;
         }
-        let mut pk = vec![4u8];
-        for pair in meta.public_key.as_bytes().chunks_exact(2) {
-            let s = std::str::from_utf8(pair).map_err(|_| bad("public key is not hex"))?;
-            pk.push(u8::from_str_radix(s, 16).map_err(|_| bad("public key is not hex"))?);
-        }
-        if crc32fast::hash(&pk[1..]) != device.pubkey_fingerprint {
-            return Err(bad("V3 signing key fingerprint differs from device"));
-        }
-        let key =
-            VerifyingKey::from_sec1_bytes(&pk).map_err(|_| bad("invalid P-256 public key"))?;
-        let signature = Signature::from_slice(sig).map_err(|_| bad("invalid P-256 signature"))?;
-        let mut transcript = Sha256::new();
-        transcript.update(b"hexmeow-hpmota/3");
-        transcript.update(d);
-        transcript.update(digest);
-        key.verify_prehash(&transcript.finalize(), &signature)
-            .map_err(|_| bad("V3 P-256 signature verification failed"))?;
         let id = Sha256::digest(d)[..20].try_into().unwrap();
         let manifest = image[manifest_offset..manifest_offset + 160].to_vec();
         let image_sha256 = hex(&digest);
@@ -313,6 +327,7 @@ impl Artifact {
             image_sha256,
             source_size,
             arv,
+            signed,
         })
     }
 }

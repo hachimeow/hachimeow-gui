@@ -1,3 +1,5 @@
+import { FirmwareSourceWarning } from "./FirmwareSourceWarning";
+import { firmwareSourceCopy, isOfficialFirmwareSource } from "../firmwareSource";
 import { useEffect, useRef, useState } from "react";
 import { Alert, App, Button, Card, Descriptions, Progress, Space, Typography } from "antd";
 import { useI18n } from "../i18n";
@@ -20,7 +22,7 @@ export function MotorIapRecoveryFlow({ scope, spec, onBusyChange }: { scope: Rec
     try { setResult(await recoveryApi.start(prepared.token, setProgress)); } catch (e) { setError(String(e)); }
     finally { setBusy(false); setPrepared(null); setNode(null); setProgress(null); } };
   const start = () => { if (!prepared) return; modal.confirm({ title: zh ? "确认恢复并写入固件？" : "Write recovery firmware?",
-    content: `${prepared.model} · Node-ID ${prepared.node_id} · SHA-256 ${prepared.sha256}`, okButtonProps: { danger: true }, onOk: () => { void run(); } }); };
+    content: <Space direction="vertical"><FirmwareSourceWarning source="local" lang={lang} /><Typography.Text>{`${prepared.model} · Node-ID ${prepared.node_id} · SHA-256 ${prepared.sha256}`}</Typography.Text></Space>, okText: firmwareSourceCopy(lang).proceed, autoFocusButton: "cancel", okButtonProps: { danger: true }, onOk: () => { void run(); } }); };
   return <div className="dfu-panel__grid">
     <Card title={zh ? "1 · 捕获故障设备" : "1 · Capture failed device"} className="dfu-card"><Space direction="vertical" className="dfu-stack">
       <Typography.Text strong>{scope.profile.name} · {spec}</Typography.Text>

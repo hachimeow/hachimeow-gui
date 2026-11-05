@@ -21,7 +21,7 @@ export interface HpmDfuDevice {
   page_size: number;
   key_fingerprint_hex: string;
   pubkey_fingerprint_hex: string;
-  security_mode: "development" | "production_confidential" | "signed_plaintext" | "v3_encrypted_unsupported";
+  security_mode: "development" | "open_plaintext" | "production_confidential" | "signed_plaintext" | "v3_encrypted_unsupported";
   otp_app_arv_floor: number;
   otp_app_arv_floor_state:
     | "informational_not_enforced"
@@ -31,14 +31,15 @@ export interface HpmDfuDevice {
 export interface HpmDfuPrepared {
   token: string;
   device: HpmDfuDevice;
-  artifact_kind: "development_raw" | "legacy_hpmota_v2" | "signed_hpmota_v3";
+  artifact_kind: "development_raw" | "legacy_hpmota_v2" | "signed_hpmota_v3" | "open_hpmota_v3";
+  signature_state: "legacy" | "unsigned_open" | "package_signature_verified" | "product_root_verified";
   source_sha256: string;
   wire_image_sha256: string;
   source_size: number;
   wire_image_size: number;
   erase_size: number;
   app_arv: number | null;
-  app_arv_state: "metadata_only_not_enforced" | "not_present" | "signature_verified_enforced";
+  app_arv_state: "metadata_only_not_enforced" | "not_present" | "signature_verified_enforced" | "integrity_checked_enforced";
   pack_tool_version: string | null;
   artifact_source: "local" | "r2";
   // HPM v2 cannot bind this label to a host-visible native firmware version.

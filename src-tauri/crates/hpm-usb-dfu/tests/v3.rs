@@ -1,8 +1,9 @@
+use hpm_usb_dfu::v3::CAP_OPEN;
 use hpm_usb_dfu::{v3::*, FlashOutcome};
 use p256::ecdsa::{signature::hazmat::PrehashSigner, Signature, SigningKey};
 use sha2::{Digest, Sha256};
 use std::{
-    io::{Cursor, Write},
+    io::{Cursor, Read, Write},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -378,4 +379,77 @@ fn format4_plaintext_tail_uses_same_entry_layout() {
             .len(),
         180
     );
+}
+
+fn unsigned4() -> (Vec<u8>, DeviceInfo) {
+    let (bytes, mut info) = fixture4(false);
+    info.capabilities |= CAP_OPEN;
+    let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+    let mut meta = String::new();
+    zip.by_name("meta.json")
+        .unwrap()
+        .read_to_string(&mut meta)
+        .unwrap();
+    let mut meta: serde_json::Value = serde_json::from_str(&meta).unwrap();
+    meta["public_key"] = serde_json::json!("");
+    let mut image = Vec::new();
+    zip.by_name("app.bin")
+        .unwrap()
+        .read_to_end(&mut image)
+        .unwrap();
+    image[96..160].fill(0);
+    let mut out = ZipWriter::new(Cursor::new(Vec::new()));
+    let options = SimpleFileOptions::default();
+    out.start_file("meta.json", options).unwrap();
+    write!(out, "{meta}").unwrap();
+    out.start_file("app.bin", options).unwrap();
+    out.write_all(&image).unwrap();
+    (out.finish().unwrap().into_inner(), info)
+}
+#[test]
+fn open_targets_accept_unsigned_and_independent_signers_but_keep_integrity() {
+    let (bytes, info) = unsigned4();
+    let app = Artifact::parse(bytes.clone(), info.clone()).unwrap();
+    assert!(!app.signed);
+    let mut strict = info.clone();
+    strict.capabilities &= !CAP_OPEN;
+    assert!(Artifact::parse(bytes, strict).is_err());
+    let (bytes, mut info) = fixture4(false);
+    info.capabilities |= CAP_OPEN;
+    info.pubkey_fingerprint ^= 1;
+    assert!(Artifact::parse(bytes.clone(), info.clone()).unwrap().signed);
+    info.capabilities &= !CAP_OPEN;
+    assert!(Artifact::parse(bytes, info).is_err());
+    let (_, mut encrypted) = fixture4(true);
+    encrypted.capabilities |= CAP_OPEN;
+    assert!(parse_info(&wire_info(&encrypted)).is_err());
+}
+
+#[test]
+fn open_unsigned_payload_still_requires_its_declared_digest() {
+    let (bytes, info) = unsigned4();
+    let mut input = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+    let mut meta = String::new();
+    input
+        .by_name("meta.json")
+        .unwrap()
+        .read_to_string(&mut meta)
+        .unwrap();
+    let mut image = Vec::new();
+    input
+        .by_name("app.bin")
+        .unwrap()
+        .read_to_end(&mut image)
+        .unwrap();
+    image[0x1000] ^= 1;
+    let mut out = ZipWriter::new(Cursor::new(Vec::new()));
+    let options = SimpleFileOptions::default();
+    out.start_file("meta.json", options).unwrap();
+    out.write_all(meta.as_bytes()).unwrap();
+    out.start_file("app.bin", options).unwrap();
+    out.write_all(&image).unwrap();
+    assert!(Artifact::parse(out.finish().unwrap().into_inner(), info)
+        .unwrap_err()
+        .to_string()
+        .contains("SHA-256"));
 }

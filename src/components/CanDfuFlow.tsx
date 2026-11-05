@@ -1,3 +1,5 @@
+import { FirmwareSourceWarning } from "./FirmwareSourceWarning";
+import { firmwareSourceCopy, isOfficialFirmwareSource } from "../firmwareSource";
 import { isReservedCanNode } from "../canNodePolicy";
 import { CanRecoveryChooser } from "./CanRecoveryChooser";
 import { HpmDfuFlow } from "./HpmDfuFlow";
@@ -329,6 +331,7 @@ export function CanDfuFlow({
       title: copy.confirmTitle,
       content: (
         <Space direction="vertical">
+          <FirmwareSourceWarning source={prepared.artifact_source} lang={lang} />
           {versionText && (
             <Alert type="warning" showIcon message={versionText} />
           )}
@@ -339,7 +342,8 @@ export function CanDfuFlow({
           </Typography.Text>
         </Space>
       ),
-      okText: copy.startUpgrade,
+      okText: isOfficialFirmwareSource(prepared.artifact_source) ? copy.startUpgrade : firmwareSourceCopy(lang).proceed,
+      autoFocusButton: "cancel",
       cancelText: copy.goBack,
       okButtonProps: { danger: true },
       onOk: () => {
@@ -379,7 +383,7 @@ export function CanDfuFlow({
     <Space><Typography.Text strong>{lang === "zh" ? "故障恢复" : "Recovery"} · {recovery.profile.name}</Typography.Text>
       <Button disabled={operationBusy} onClick={() => void leaveRecovery()}>{lang === "zh" ? "返回普通 CAN 升级" : "Return to normal CAN update"}</Button></Space>
     {recovery.profile.family === "hpm"
-      ? <HpmDfuFlow mode="recovery-can" recoveryToken={recovery.token} recoverySpec={spec} onBusyChange={setHpmBusy} />
+      ? <HpmDfuFlow mode="recovery-can" recoveryToken={recovery.token} recoverySpec={spec} recoveryProfile={recovery.profile} onBusyChange={setHpmBusy} />
       : <MotorIapRecoveryFlow scope={recovery} spec={spec} onBusyChange={setHpmBusy} />}
     {error && <Alert type="error" message={error} />}
   </Space>;
