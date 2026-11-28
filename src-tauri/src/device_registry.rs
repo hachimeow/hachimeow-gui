@@ -151,7 +151,7 @@ mod tests {
         );
         assert_eq!(
             display_name(MEOW_MOTOR_VENDOR_ID, MEOW_MOTOR_3525_PRODUCT_CODE),
-            Some("hexmeow 3525")
+            Some("HachiMeow 3525")
         );
         assert_eq!(
             classify(CIA402_MOTOR_VENDOR_ID, MEOW_MOTOR_3525_PRODUCT_CODE),
@@ -167,11 +167,11 @@ mod tests {
         );
         assert_eq!(
             display_name(MEOW_MOTOR_VENDOR_ID, MEOW_MOTOR_4310_PRODUCT_CODE),
-            Some("hexmeow 4310")
+            Some("HachiMeow 4310")
         );
         assert_eq!(
             display_name(MEOW_MOTOR_VENDOR_ID, MEOW_MOTOR_4342_PRODUCT_CODE),
-            Some("hexmeow 4342")
+            Some("HachiMeow 4342")
         );
 
         assert_eq!(

@@ -580,7 +580,7 @@ pub enum ProfileError {
     EmptyProfileId,
     #[error("a disabled profile must include a reason")]
     EmptyDisabledReason,
-    #[error("this backend only accepts hexmeow vendor 0x{VENDOR_ID:08X}, got 0x{0:08X}")]
+    #[error("this backend only accepts HachiMeow vendor 0x{VENDOR_ID:08X}, got 0x{0:08X}")]
     ForeignVendor(u32),
     #[error("{0} must not contain the unprovisioned sentinel")]
     SentinelValue(&'static str),

@@ -1,14 +1,14 @@
 //! Fleet-shared CANopen object indices and protocol magic values.
 //!
 //! Canonical specs: `can-related-conventions/specs/canopen-cob-id-and-node-id.md`
-//! (§4 hexmeow manufacturer block `0x2100–0x21FF`, node-id story) and
+//! (§4 HachiMeow manufacturer block `0x2100–0x21FF`, node-id story) and
 //! `specs/dfu-over-canopen.md` (DFU objects, stay-magic handshake). Firmware
 //! and the host tool both import these — no re-declared literals.
 
 #![no_std]
 
 // ---------------------------------------------------------------------------
-// hexmeow manufacturer standard block 0x2100–0x21FF (COB-ID doc §4).
+// HachiMeow manufacturer standard block 0x2100–0x21FF (COB-ID doc §4).
 // 0x2000–0x20FF is FROZEN reserved-legacy (old hexfellow objects) — never
 // allocate there.
 // ---------------------------------------------------------------------------
@@ -80,8 +80,9 @@ pub const STAY_MAGIC: u32 = 0xB007_10AD;
 /// Image-container header magic (`stm32-bl/docs/image-container.md`).
 pub const CONTAINER_MAGIC: u32 = 0x4D45_4F57;
 
-/// hexmeow CANopen vendor id (`0x1018:01`). Tools MUST verify this before
-/// interpreting any hexmeow object on a node (COB-ID doc §4).
+/// HachiMeow CANopen vendor id (`0x1018:01`), retaining the legacy `hexm` value.
+/// Tools MUST verify this before interpreting any HachiMeow object on a node
+/// (COB-ID doc §4).
 pub const VENDOR_ID: u32 = 0x6865_786D;
 
 /// `0x1010` store-parameters signature ("save", CiA 301).

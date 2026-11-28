@@ -1,7 +1,7 @@
 # Device identity & auto-discovery (CANopen `0x1018`)
 
 How the GUI figures out **what** is on the CAN bus and **which panel** to open
-for it. This is the "who is who" convention for hex-meow devices.
+for it. This is the "who is who" convention for HachiMeow devices.
 
 > Looking for the **list of all known devices** (motors, IMU, …)? See the
 > human-readable catalog: [known-devices.md](known-devices.md).
@@ -14,7 +14,7 @@ for it. This is the "who is who" convention for hex-meow devices.
 2. `hex-motor`'s `Cia402Manager` sweeps heartbeats and, for each new node, reads
    its **identity object `0x1018`** over SDO (vendor id, product code, …).
 3. The backend maps the exact `(vendor_id, product_code)` → a **device kind**
-   (`"motor"`, `"imu"`, `"lift"`, or `"unknown"`) and ships it as `device_type` on each entry
+   (`"cia402_motor"`, `"meow_motor"`, `"imu"`, `"lift"`, or `"unknown"`) and ships it as `device_type` on each entry
    of `list_devices()`.
 4. The sidebar lists every discovered device. **Clicking one routes by
    `device_type`**: the control workspace opens a matching panel; Device
@@ -28,25 +28,37 @@ exactly "like motors".
 
 | Sub | Field            | convention |
 | --- | ---------------- | ------------------- |
-| 01  | Vendor ID        | ASCII: `0x00686578`="hex" (**HEXFELLOW**), `0x6865786D`="hexm" (**hex-meow**) |
+| 01  | Vendor ID        | ASCII: `0x00686578`="hex" (**HEXFELLOW**), `0x6865786D`="hexm" (**HachiMeow**, legacy identifier) |
 | 02  | Product Code     | ASCII model tag, e.g. `0x00696D75` = `"imu"` |
 | 03  | Revision Number  | firmware date/letter code |
 | 04  | Serial Number    | per-unit |
 
 ASCII-as-hex makes identities human-readable in a bus sniffer: `0x00686578`
-reads `h e x` (HEXFELLOW), `0x6865786D` reads `h e x m` (hex-meow), and the
+reads `h e x` (HEXFELLOW), `0x6865786D` reads `h e x m` (HachiMeow), and the
 IMU product `0x00696D75` reads `i m u`.
+
+HachiMeow was formerly branded HEXMEOW. The existing `hexm` vendor ID,
+firmware `0x1008` names, and protocol identifiers retain their original bytes;
+the brand change only updates host-side friendly names. Raw firmware names
+may therefore still contain `hexmeow` and must not be rewritten before strict
+protocol checks. HEXFELLOW identities and third-party model names are separate
+from this brand change.
 
 A device **kind** may map to **several** product codes (e.g. future IMU variants
 `IMU2`, a different sensor) — they all share **one** frontend panel.
 
 ## Where the registry lives
 
-- **Motors** are routed only from exact tuples in
-  `device_registry::MOTOR_IDENTITIES`, mirrored from the motor driver's known
-  product table.
-- **Non-motor** devices (IMU, …) are registered in **this repo**:
-  [`src-tauri/src/device_registry.rs`](../src-tauri/src/device_registry.rs).
+- **CANopen panel routing** is registered by exact tuple in
+  [`hexmeow-dfu-targets::TARGETS`](../src-tauri/crates/hexmeow-dfu-targets/src/lib.rs).
+  The same catalog owns the associated STM32 / Motor IMG firmware-update
+  policies and host-side display names. HPM update-only identities have a
+  separate catalog in `src-tauri/src/hpm_can_profiles.rs`.
+- [`device_registry.rs`](../src-tauri/src/device_registry.rs) maps the catalog's
+  `DeviceClass` to the GUI's `DeviceKind` and exposes its browser names.
+- The `hex-motor` driver's `KNOWN_DEVICES` and `MeowMotorModel::display_name()`
+  also provide driver-level friendly names. Update these when adding a
+  corresponding driver-supported product.
 
 `device_registry::classify(vendor_id, product_code) -> DeviceKind` returns the
 kind; anything not listed is treated as `Unknown` and cannot open motor
@@ -54,19 +66,16 @@ controls.
 
 ### Add a new IMU (or other non-motor device)
 
-1. Add a row to `NON_MOTOR_DEVICES` in `device_registry.rs`:
-   ```rust
-   KnownDevice {
-       vendor_id: VENDOR_HEXM,
-       product_code: 0x........,     // exact ASCII model tag
-       kind: DeviceKind::Imu,        // same kind → same panel
-       name: "hex-meow IMU mk2",
-   },
-   ```
+1. Add a `TargetDescriptor` to `hexmeow-dfu-targets::TARGETS` with the exact
+   vendor/product identity and `device_class: DeviceClass::Imu`. Use a
+   human-readable name such as `HachiMeow IMU mk2` for `device_name`. Keep
+   firmware application-name policies separate from display names, and keep
+   firmware updating disabled until its hardware/firmware policy is qualified.
 2. Nothing else for IMUs — every exact `DeviceKind::Imu` product tuple routes
    to the single `ImuPanel`. Do not add vendor-wide wildcard entries.
-3. New **kind** (not IMU)? Add a `DeviceKind` variant, give it a panel, and add a
-   routing arm in `App.tsx` (see below).
+3. New **kind** (not IMU)? Add matching `DeviceClass` and `DeviceKind` variants,
+   map between them, give the kind a panel, and add a routing arm in `App.tsx`
+   (see below).
 
 ## The click-to-route flow
 
@@ -82,7 +91,8 @@ Sidebar lists devices; an IMU row shows an "IMU" badge
         ▼
 App.tsx control-panel switch:
    selected.device_type === "imu"     → <ImuPanel info connected />
-   selected.device_type === "motor"   → <MotorDetail … />
+   selected.device_type === "cia402_motor" → CiA402 motor controls
+   selected.device_type === "meow_motor"   → dedicated Meow Motor controls
    selected.device_type === "lift"    → prompt to open Lift tool
    selected.device_type === "unknown" → safe unsupported-device notice
 ```
@@ -122,7 +132,7 @@ Communication settings and motor zero are separate button transactions:
   The old link settings remain active until a physical power cycle;
 - custom Meow Motor communication settings also use `0x2001`, but retain their
   dedicated `0x1010:04` save transaction;
-- registered hex-meow products use `0x2100/0x2101`. The actual
+- registered HachiMeow IMU/lift products use `0x2100/0x2101`. The actual
   `0x2100:00` value controls capability: `1` exposes only nominal timing,
   while `3` also exposes data bitrate and TPDO BRS. These fields are
   write-through and are never followed by `0x1010` or an automatic reset;

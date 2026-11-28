@@ -1,6 +1,9 @@
 # hexmeow-stm32-can-dfu
 
-Reusable host-side safety gates for the hexmeow STM32 CANopen DFU backend.
+Reusable host-side safety gates for the HachiMeow STM32 CANopen DFU backend.
+
+The crate name `hexmeow-stm32-can-dfu` and existing firmware identity strings
+remain unchanged for compatibility.
 
 The API is intentionally fail-closed:
 

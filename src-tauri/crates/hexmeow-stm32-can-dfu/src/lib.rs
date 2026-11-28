@@ -1,4 +1,4 @@
-//! Reusable safety gates for hexmeow STM32 DFU over CANopen.
+//! Reusable safety gates for HachiMeow STM32 DFU over CANopen.
 //!
 //! The crate deliberately separates read-only discovery from every proprietary
 //! object and every SDO download:

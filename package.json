@@ -2,7 +2,7 @@
   "name": "hexmeow-gui-frontend",
   "private": true,
   "license": "MIT",
-  "author": "hexmeow <kisonhe@hexmeow.com>",
+  "author": "HachiMeow <kisonhe@hexmeow.com>",
   "type": "module",
   "scripts": {
     "test": "node --test test/*.test.ts",

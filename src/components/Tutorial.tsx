@@ -350,8 +350,8 @@ const AUTHENTICITY_SLIDES: Slide[] = [
   {
     title: { en: "2 · Read source and registration separately", zh: "2 · 分开查看来源与注册状态" },
     body: {
-      en: "Signed hexmeow devices are verified offline with a product-pinned P-256 key. Meow Motor uses its complete 0x4001 v1 envelope and the online issuance ledger. Network failure is never displayed as a counterfeit verdict.",
-      zh: "自有 hexmeow 设备使用产品固定的 P-256 公钥离线验签；Meow Motor 使用完整 0x4001 v1 envelope 与在线签发账本。网络故障不会被显示成盗版结论。",
+      en: "Signed HachiMeow devices are verified offline with a product-pinned P-256 key. Meow Motor uses its complete 0x4001 v1 envelope and the online issuance ledger. Network failure is never displayed as a counterfeit verdict.",
+      zh: "自有 HachiMeow 设备使用产品固定的 P-256 公钥离线验签；Meow Motor 使用完整 0x4001 v1 envelope 与在线签发账本。网络故障不会被显示成盗版结论。",
     },
   },
   {

@@ -1,9 +1,18 @@
-# hexmeow GUI (Tauri)
+# HachiMeow GUI (Tauri)
 
-A Tauri 2.x desktop service GUI for hexmeow devices. It includes the original
+A Tauri 2.x desktop service GUI for HachiMeow devices. It includes the original
 CiA402 motor host plus robot/controller discovery, arm/base/lift/end-effector
 tools, commissioning and configuration flows, firmware updates, CAN analysis,
 diagnostics, and device-authenticity checks.
+
+Source: [hachimeow/hachimeow-gui](https://github.com/hachimeow/hachimeow-gui).
+
+The current brand is **HachiMeow** (formerly HEXMEOW). Release packages still
+use `hexmeow-gui` until the installer migration is complete, so the download
+and installation commands below retain that filename. Existing crate names,
+device IDs, firmware names, Zenoh keys, domains, and data-format identifiers
+remain compatible with existing devices and files. Original copyright notices
+and third-party attributions retain their existing wording.
 
 Frontend: **Vite + React + TypeScript + Ant Design + ECharts**.
 Backend: **pure Rust** (Tauri commands over `hex-motor`).
@@ -39,9 +48,9 @@ tauri-test/
 
 ## Prerequisites
 
-The `hex-motor` 0.3.2 driver, including 3525 support and position presets,
-is downloaded from crates.io. `src-tauri/Cargo.lock` pins the resolved version
-and package checksum for local and CI builds.
+The `hex-motor` 0.3.3 driver, including HachiMeow device names, 3525 support,
+and position presets, is downloaded from crates.io. `src-tauri/Cargo.lock`
+pins the resolved version and package checksum for local and CI builds.
 
 ### 1. System libraries (Linux)
 
@@ -156,7 +165,7 @@ does.
 
 **Quick confirmation:** install GNOME Web (`sudo apt install epiphany-browser`),
 maximize it, and scroll a long page. If Epiphany is *also* laggy when large,
-it's this WebKitGTK/X11 limitation (not hexmeow-gui), and switching to Wayland
+it's this WebKitGTK/X11 limitation (not HachiMeow GUI), and switching to Wayland
 is the fix.
 
 ## Packaging (Ubuntu x64)
@@ -183,9 +192,10 @@ Outputs land in `src-tauri/target/release/bundle/{deb,appimage}/`.
   On Ubuntu 22.04+ you may need FUSE: `sudo apt install libfuse2` (or run with
   `--appimage-extract-and-run`).
 
-> **Rename compatibility (v1.3.0):** the user-facing product is now
-> `hexmeow-gui`, while the bundle identifier, WebView data identity, internal
-> executable name, and legacy local-storage keys remain stable. The Windows MSI
+> **Historical rename compatibility (v1.3.0):** this release changed the
+> package name from `hex-motor-gui` to `hexmeow-gui`, while keeping the bundle
+> identifier, WebView data identity, internal executable name, and legacy
+> local-storage keys stable. The Windows MSI
 > UpgradeCode is pinned to the previous value, the NSIS installer migrates the
 > old registration in place, and the Debian package replaces `hex-motor-gui`.
 > On macOS the new `.app` has a different filename; after copying it, remove the

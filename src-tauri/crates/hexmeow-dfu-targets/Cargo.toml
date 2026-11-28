@@ -3,7 +3,7 @@ name = "hexmeow-dfu-targets"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.81"
-description = "Single build-time identity and firmware-backend catalog for HexMeow GUI"
+description = "Single build-time identity and firmware-backend catalog for HachiMeow GUI"
 license = "MIT OR Apache-2.0"
 
 [dependencies]

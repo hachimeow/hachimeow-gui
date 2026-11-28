@@ -260,7 +260,7 @@ export function AuthenticityPanel({ connected, devices }: Props) {
       {!connected ? (
         <Empty description={text("Connect a CAN bus to begin heartbeat discovery", "连接 CAN 总线后开始心跳发现")} />
       ) : candidates.length === 0 ? (
-        <Empty description={text("Waiting for a known Meow Motor or signed hexmeow device heartbeat", "等待已知 Meow Motor 或带签名的 hexmeow 设备心跳")} />
+        <Empty description={text("Waiting for a known Meow Motor or signed HachiMeow device heartbeat", "等待已知 Meow Motor 或带签名的 HachiMeow 设备心跳")} />
       ) : (
         <Spin spinning={busy === "scan"} tip={text("Strictly reading proofs…", "正在严格读取证明…")}>
           <div className="authenticity-grid">

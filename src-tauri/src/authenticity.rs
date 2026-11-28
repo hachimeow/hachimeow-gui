@@ -533,7 +533,7 @@ fn view(
         session_epoch: target.session_epoch,
         identity,
         device_name: device_registry::display_name(identity.vendor_id, identity.product_code)
-            .unwrap_or("known hexmeow device")
+            .unwrap_or("known HachiMeow device")
             .to_owned(),
         scheme,
         local_status,

@@ -1,38 +1,46 @@
-# Tutorial media
+# HachiMeow GUI tutorial media
 
-Drop the getting-started screenshots / screen-recordings referenced by the
-in-app tutorial here. Vite serves everything under `public/` at the site root,
-so a file at `public/tutorial/01-connect.png` is loaded as `/tutorial/01-connect.png`.
+Tutorial screenshots and recordings are referenced by
+`src/components/Tutorial.tsx`. Vite serves `public/` at the site root, so
+`public/tutorial/01-connect.png` is loaded as `/tutorial/01-connect.png`.
 
 ## Landing-page "Getting started" guide
 
-Referenced by the `HOME_SLIDES` array in `src/components/Tutorial.tsx`:
+`HOME_SLIDES` references these files, which have not been supplied yet:
 
 - `01-connect.png`  — choosing the CAN interface and pressing Connect
 - `02-select.png`   — picking a motor from the sidebar
 - `03-drive.mp4`    — driving a motor and watching the chart
 
-## Per-app tutorials
+## Current screenshot tutorials
 
-Every tool has its own tutorial, opened by the **Tutorial / 使用教程** button in
-that app's header. Each starts with blank placeholder steps that already point
-at a per-app subfolder, so filling one in is just dropping a screenshot:
+The **Tutorial / 使用教程** button opens the matching entry in `TUTORIALS`.
+These screenshot sets are currently referenced:
 
-- `control/01.png`, `control/02.png`, …   — Motor Control
-- `changeId/01.png` …                     — Change Node ID
-- `zero/01.png` …                         — Position Preset (Zero)
-- `hopea3/01.png` …                       — HopeA3 base
-- `smartknob/01.png` …                    — SmartKnob
-- `zenoh/01.png` …                        — Base (Zenoh)
-- `arm/01.png` …                          — Arm (Zenoh)
-- `canalyzer/01.png` …                    — CAN Analyzer
+- `control/01.png` through `08.png` — Motor Control.
+- `smartknob/01.png` through `04.png` — SmartKnob.
+- `canalyzer/01.png` through `02.png` — CAN Analyzer.
 
-After adding a screenshot, replace that step's placeholder body text in the
-`placeholderSlides` output — or write proper slides for the tool in the
-`TUTORIALS` map in `src/components/Tutorial.tsx`. Change the step `count` there
-to add or remove steps. To use a video instead, drop an `.mp4` and switch the
-slide's `media.type` to `"video"`.
+`changeId/01.png` through `04.png` and `zero/01.png` through `02.png` are
+historical assets with no current tutorial reference. Device Settings now
+documents communication settings and position presets in `SETTINGS_SLIDES`.
+Do not reuse those older screenshots without checking them against the
+current workflow.
+
+## Placeholder and text tutorials
+
+`hopea3`, `zenoh`, `arm`, `config`, and `calibrationUpdate` each use three
+placeholder screenshot paths, `/<tool>/01.png` through `03.png` under
+`/tutorial/`. These files have not been supplied yet. Other written guides,
+including Device Settings, use text slides without requiring an image.
+
+When supplying a placeholder tutorial, add the media and replace its step
+titles and body text in `TUTORIALS`. Adjust the `placeholderSlides` count if
+needed. For a recording, add an `.mp4` and set `media.type` to `"video"`.
 
 Slides whose media file is missing fall back to a "(screenshot / video goes here)"
 caption automatically, so every tutorial works before you add real media.
-Recommended image size: ~1200×840 (the slide area is 640px wide × 280px tall).
+Capture new screenshots from HachiMeow GUI, with its current title, icon, and
+device labels. Keep genuine hardware model names and raw protocol identities
+as reported. Recommended image size: ~1200×840 (the slide area is 640px wide ×
+280px tall).

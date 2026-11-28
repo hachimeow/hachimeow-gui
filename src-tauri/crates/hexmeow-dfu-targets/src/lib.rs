@@ -158,7 +158,7 @@ impl TargetDescriptor {
     }
 }
 
-/// HexMeow vendor ID, ASCII `hexm`.
+/// HachiMeow vendor ID; the legacy ASCII `hexm` value is retained.
 pub const VENDOR_HEXM: u32 = 0x6865_786D;
 pub const PRODUCT_IMU_G4: u32 = 0x0069_6D75;
 pub const PRODUCT_ARM_IMU: u32 = 0x6169_6D75;
@@ -249,7 +249,7 @@ pub const TARGETS: &[TargetDescriptor] = &[
     TargetDescriptor {
         profile_id: "imu-g4-bench",
         display_name: "IMU bench / demo",
-        device_name: Some("hex-meow IMU G4"),
+        device_name: Some("HachiMeow IMU G4"),
         device_class: DeviceClass::Imu,
         vendor_id: VENDOR_HEXM,
         product_code: PRODUCT_IMU_G4,
@@ -263,7 +263,7 @@ pub const TARGETS: &[TargetDescriptor] = &[
     TargetDescriptor {
         profile_id: "arm-imu-v1",
         display_name: "Arm IMU",
-        device_name: Some("hex-meow arm IMU"),
+        device_name: Some("HachiMeow arm IMU"),
         device_class: DeviceClass::Imu,
         vendor_id: VENDOR_HEXM,
         product_code: PRODUCT_ARM_IMU,
@@ -278,7 +278,7 @@ pub const TARGETS: &[TargetDescriptor] = &[
     TargetDescriptor {
         profile_id: "lift-g0b1-v1",
         display_name: "Lift controller",
-        device_name: Some("hex-meow lift controller"),
+        device_name: Some("HachiMeow lift controller"),
         device_class: DeviceClass::Lift,
         vendor_id: VENDOR_HEXM,
         product_code: PRODUCT_LIFT,
@@ -343,8 +343,8 @@ pub const TARGETS: &[TargetDescriptor] = &[
     },
     TargetDescriptor {
         profile_id: "custom-motor-3525-v1",
-        display_name: "hexmeow 3525",
-        device_name: Some("hexmeow 3525"),
+        display_name: "HachiMeow 3525",
+        device_name: Some("HachiMeow 3525"),
         device_class: DeviceClass::MeowMotor,
         vendor_id: MEOW_MOTOR_VENDOR_ID,
         product_code: MEOW_MOTOR_3525_PRODUCT_CODE,
@@ -360,8 +360,8 @@ pub const TARGETS: &[TargetDescriptor] = &[
     },
     TargetDescriptor {
         profile_id: "custom-motor-4310-v1",
-        display_name: "hexmeow 4310",
-        device_name: Some("hexmeow 4310"),
+        display_name: "HachiMeow 4310",
+        device_name: Some("HachiMeow 4310"),
         device_class: DeviceClass::MeowMotor,
         vendor_id: MEOW_MOTOR_VENDOR_ID,
         product_code: MEOW_MOTOR_4310_PRODUCT_CODE,
@@ -377,8 +377,8 @@ pub const TARGETS: &[TargetDescriptor] = &[
     },
     TargetDescriptor {
         profile_id: "custom-motor-4342-v1",
-        display_name: "hexmeow 4342",
-        device_name: Some("hexmeow 4342"),
+        display_name: "HachiMeow 4342",
+        device_name: Some("HachiMeow 4342"),
         device_class: DeviceClass::MeowMotor,
         vendor_id: MEOW_MOTOR_VENDOR_ID,
         product_code: MEOW_MOTOR_4342_PRODUCT_CODE,
@@ -705,7 +705,7 @@ mod tests {
         let target =
             target_by_identity(MEOW_MOTOR_VENDOR_ID, MEOW_MOTOR_3525_PRODUCT_CODE).unwrap();
         assert_eq!(target.device_class, DeviceClass::MeowMotor);
-        assert_eq!(target.device_name, Some("hexmeow 3525"));
+        assert_eq!(target.device_name, Some("HachiMeow 3525"));
         assert!(!target.is_enabled());
         assert!(target.motor_img_policy().is_none());
         assert_eq!(target.preflight, PreflightPolicy::None);

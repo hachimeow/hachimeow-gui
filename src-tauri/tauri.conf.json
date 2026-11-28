@@ -13,7 +13,7 @@
     "withGlobalTauri": true,
     "windows": [
       {
-        "title": "hexmeow-gui",
+        "title": "HachiMeow GUI",
         "width": 960,
         "height": 680,
         "resizable": true,
@@ -28,7 +28,7 @@
     "active": true,
     "targets": "all",
     "category": "Utility",
-    "shortDescription": "Service GUI for hexmeow motors, robots, and firmware",
+    "shortDescription": "Service GUI for HachiMeow motors, robots, and firmware",
     "icon": [
       "icons/32x32.png",
       "icons/64x64.png",

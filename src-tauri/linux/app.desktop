@@ -17,8 +17,8 @@
 --}}
 [Desktop Entry]
 Type=Application
-Name=hexmeow GUI
-Name[zh_CN]=hexmeow 上位机
+Name=HachiMeow GUI
+Name[zh_CN]=HachiMeow 上位机
 GenericName=Motor Service GUI
 GenericName[zh_CN]=电机上位机
 {{#if comment}}
@@ -29,7 +29,7 @@ StartupWMClass={{exec}}
 Icon={{icon}}
 Terminal=false
 Categories={{categories}}
-Keywords=hexmeow;motor;CAN;CANopen;CiA402;DFU;firmware;robot;
+Keywords=HachiMeow;motor;CAN;CANopen;CiA402;DFU;firmware;robot;
 {{#if mime_type}}
 MimeType={{mime_type}}
 {{/if}}

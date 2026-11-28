@@ -3,7 +3,7 @@ name = "hexmeow-stm32-can-dfu"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.81"
-description = "Reusable, fail-closed STM32 DFU-over-CANopen core for hexmeow devices."
+description = "Reusable, fail-closed STM32 DFU-over-CANopen core for HachiMeow devices."
 license = "MIT OR Apache-2.0"
 
 [features]

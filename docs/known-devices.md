@@ -1,22 +1,30 @@
 # Known devices catalog (CANopen `0x1018` identity)
 
-A **human-readable** list of every device the GUI knows about, keyed by its
-`0x1018` identity `(vendor_id, product_code)`. Use it to proofread the two
-machine-readable sources of truth:
+A **human-readable** catalog of known CANopen devices, keyed by each device's
+`0x1018` identity `(vendor_id, product_code)`. Use it to proofread the GUI's
+central catalog and the driver-level names:
 
 | Device class | Source of truth (code) | Used for |
 | --- | --- | --- |
-| **Motors** | `hex-motor` → `KNOWN_DEVICES`; GUI → `device_registry::MOTOR_IDENTITIES` | friendly name + safe panel/settings routing |
-| **Non-motor** (IMU, …) | this repo → [`src-tauri/src/device_registry.rs`](../src-tauri/src/device_registry.rs) | panel/settings routing (`device_type`) |
+| **CANopen device registry** | [`hexmeow-dfu-targets::TARGETS`](../src-tauri/crates/hexmeow-dfu-targets/src/lib.rs), exposed by [`device_registry.rs`](../src-tauri/src/device_registry.rs) | device class, friendly name, associated firmware policy, safe panel/settings routing |
+| **Driver names** | `hex-motor` → `KNOWN_DEVICES` and `MeowMotorModel::display_name()` | driver-level discovery and motor display names |
 
-> Keep this file in sync by hand when you edit either source. Classification
+> Keep this file in sync by hand when you edit the catalog or driver. Classification
 > always requires an exact `(vendor_id, product_code)` tuple. Vendor-wide
 > wildcard routing is deliberately forbidden.
 
+HPM update-only identities use a separate catalog, described at the end of
+this document.
+
 ASCII note: identities are often ASCII-as-hex — `0x00686578` = `\0 h e x` =
-**"hex"** (HEXFELLOW), `0x6865786D` = `h e x m` = **"hexm"** (hex-meow),
+**"hex"** (HEXFELLOW), `0x6865786D` = `h e x m` = **"hexm"** (HachiMeow),
 `0x00696D75` = `\0 i m u`, `0x61696D75` = `a i m u`, and
 `0x006C6674` = `\0 l f t`.
+
+The `hexm` value is a legacy identifier from the former HEXMEOW brand and
+remains unchanged. Current host-side product labels use HachiMeow; raw
+firmware names, product codes, and third-party identities retain their exact
+protocol values.
 
 ---
 
@@ -25,14 +33,14 @@ ASCII note: identities are often ASCII-as-hex — `0x00686578` = `\0 h e x` =
 | Vendor ID | ASCII | Who |
 | --- | --- | --- |
 | `0x00686578` | `"hex"` | **HEXFELLOW** — CiA402 motors, GELLO, … |
-| `0x6865786D` | `"hexm"` | **hex-meow** — IMU, lift, … |
+| `0x6865786D` | `"hexm"` | **HachiMeow** — IMU, lift, … |
 | `0x4859444C` | — | HEX CiA402 motor-series vendor |
 
 ---
 
 ## Motors  — routes to the **Motor** panel (`MotorDetail`)
 
-Source: `hex-motor` `KNOWN_DEVICES`.
+Source: the GUI target catalog, mirrored by `hex-motor` `KNOWN_DEVICES`.
 
 | Vendor ID | Product code | ASCII (product) | Name | Settings schema | Zero |
 | --- | --- | --- | --- | --- | --- |
@@ -48,9 +56,9 @@ The custom Meow Motor protocol uses its own exact identities and `MeowMotorPanel
 
 | Vendor ID | Product code | Name | Gear ratio | PV target ceiling (Rev/s) |
 | --- | --- | --- | --- | --- |
-| `0x00686578` | `0x6C64AE8D` | hexmeow 3525 | 25:1 | 10 (provisional) |
-| `0x00686578` | `0x6C64BC78` | hexmeow 4310 | 10:1 | 8 |
-| `0x00686578` | `0x6C64BCAA` | hexmeow 4342 | 42:1 | 3 |
+| `0x00686578` | `0x6C64AE8D` | HachiMeow 3525 | 25:1 | 10 (provisional) |
+| `0x00686578` | `0x6C64BC78` | HachiMeow 4310 | 10:1 | 8 |
+| `0x00686578` | `0x6C64BCAA` | HachiMeow 4342 | 42:1 | 3 |
 
 Commands and feedback already use output-shaft units; the gear ratio is display
 metadata. TODO: replace the provisional 3525 ceiling in `src/meowMotorUi.ts`
@@ -81,13 +89,13 @@ do not confirm the device's IAP handshake identity or enable OTA by themselves.
 
 ## Non-motor devices — routed by `device_type` to a dedicated panel
 
-Source: this repo's `device_registry.rs`.
+Source: `hexmeow-dfu-targets::TARGETS`, exposed through `device_registry.rs`.
 
 | Vendor ID | Product code | ASCII (product) | Kind | Panel | Settings schema | Heartbeat | Name |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `0x6865786D` | `0x00696D75` | `"imu"` | `imu` | `ImuPanel` (2D + 3D) | `0x2100/0x2101` | 500 ms | hex-meow IMU G4 |
-| `0x6865786D` | `0x61696D75` | `"aimu"` | `imu` | `ImuPanel` (2D + 3D) | `0x2100/0x2101` | 500 ms | hex-meow arm IMU |
-| `0x6865786D` | `0x006C6674` | `"lft"` | `lift` | redirects to the Lift tool | `0x2100/0x2101` | device-defined | hex-meow lift controller |
+| `0x6865786D` | `0x00696D75` | `"imu"` | `imu` | `ImuPanel` (2D + 3D) | `0x2100/0x2101` | 500 ms | HachiMeow IMU G4 |
+| `0x6865786D` | `0x61696D75` | `"aimu"` | `imu` | `ImuPanel` (2D + 3D) | `0x2100/0x2101` | 500 ms | HachiMeow arm IMU |
+| `0x6865786D` | `0x006C6674` | `"lft"` | `lift` | redirects to the Lift tool | `0x2100/0x2101` | device-defined | HachiMeow lift controller |
 
 > Multiple IMU product codes may be added here; they all share the one `ImuPanel`.
 > `0x2100:00` remains the runtime capability source: a known product reporting
@@ -117,7 +125,7 @@ node's **heartbeat** (`0x700 + node-id`) and then reads its `0x1018` identity.
 **Heartbeat period is per-device, not universal** — it's the device's `0x1017`
 producer-heartbeat-time:
 
-- hex-meow **IMU**: 500 ms (firmware `0x1017` default)
+- HachiMeow **IMU**: 500 ms (firmware `0x1017` default)
 - **motors**: ~1 s (typical)
 
 Discovery only needs the node to heartbeat *at all*; the exact period only
