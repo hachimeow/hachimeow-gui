@@ -203,6 +203,7 @@ jobs:
         with:
           workspaces: src-tauri
           key: ${{ matrix.platform }}
+          cache-on-failure: true
 
       - name: Setup Node
         uses: actions/setup-node@v6
@@ -212,6 +213,25 @@ jobs:
 
       - name: Install frontend dependencies
         run: npm ci
+
+      - name: Configure the numeric Windows MSI version
+        if: matrix.platform == 'windows-latest'
+        shell: bash
+        env:
+          APP_VERSION: ${{ needs.version.outputs.app_version }}
+        run: |
+          node --input-type=module <<'JS'
+          import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+          const file = 'src-tauri/tauri.windows.conf.json';
+          const config = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : {};
+          const version = process.env.APP_VERSION.split(/[-+]/, 1)[0];
+          config.bundle ??= {};
+          config.bundle.windows ??= {};
+          config.bundle.windows.wix ??= {};
+          config.bundle.windows.wix.version = version;
+          writeFileSync(file, JSON.stringify(config, null, 2) + '\n');
+          console.log(`MSI package version: ${version}; application version: ${process.env.APP_VERSION}`);
+          JS
 
       # tauri-action runs `npm run build` (beforeBuildCommand) + `tauri build`,
       # using the local @tauri-apps/cli devDependency. On a tag it creates (or

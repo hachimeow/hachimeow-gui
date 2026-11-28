@@ -61,6 +61,12 @@ Every release-workflow job, including version metadata validation, checks out
 this arm revision into `_arm` and makes a local sibling clone at `../hex-arm`.
 The shared protobuf contract retains its existing pinned input.
 
+The Cargo package remains the single application version source. Windows CI
+derives a numeric MSI version from its major/minor/patch fields and supplies
+it through the platform configuration. For example, application version
+`1.8.0-rc.1` produces MSI package version `1.8.0`; the application and release
+retain their full prerelease version.
+
 The reviewed arm and description revisions are published to their HachiMeow
 origins. The GUI bundles description assets, so an installed application and
 the release workflow do not need a separate description checkout. Developers
