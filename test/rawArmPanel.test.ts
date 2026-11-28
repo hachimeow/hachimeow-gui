@@ -97,30 +97,38 @@ function panel(t: TestContext, lang = "en") {
   const pose = { xyz: [0, 0, 0.2], rpy: [0, 0, 0] };
   const q = Array(6).fill(0);
   const model = { joints: q.map((_, i) => ({ name: `joint_${i + 1}`, lower: -3, upper: 3 })), home: q, folded: [0, -1.57, 1.57, 0, 0, 0], tcp: pose,
-    tool: { kind: "gp80", joint: { name: "finger_joint1", lower: 0, upper: 0.04 } } };
+    tool: { kind: "gp80", joint: { name: "finger_joint1", lower: 0, upper: 0.04 }, closed: 0, open: 0.04 } };
+  const gr80 = { kind: "gr80", joint: { name: "jaw_joint1", lower: -0.266, upper: 0 }, closed: 0, open: -0.266 };
   const factory: FactoryReading[] = q.map(() => ({ state: "valid", factor: 1 }));
   const session = { iface: "can0", data_bitrate: 5000000, arm_xml: "<robot />", tool_xml: "<tool />", model, factory, gravity_scale: q.map(() => 1),
     installation: defaults.installation, gains: defaults.gains, limits: defaults.limits, goal_tolerance: defaults.goalTolerance };
   const status = { mode: "monitor", gravity_scale: q.map(() => 1), goal_tolerance: defaults.goalTolerance, error: null,
-    feedback: { tcp: pose, q, preview_seed: { q, tcp: pose }, tool: { position: 0 }, gravity_nm: null } };
+    feedback: { tcp: pose, q, preview_seed: { q, tcp: pose }, tool: { position: 0, model_position: 0 }, gravity_nm: null } };
   Object.assign(ipc, {
-    raw_arm_session: () => null, raw_arm_model: () => model, raw_arm_connect: () => factory, raw_arm_disconnect: () => undefined,
+    raw_arm_session: () => null, raw_arm_model: () => ({ ...model, tool: gr80 }),
+    raw_arm_connect: () => factory, raw_arm_disconnect: () => undefined,
     raw_arm_status: () => status,
   });
   const hosts: any = Object.fromEntries(["Alert", "Button", "Card", "Checkbox", "Input", "InputNumber", "Segmented", "Select", "Slider", "Space", "Tag"]
     .map(k => [k, k]));
-  hosts.App = { useApp: () => ({ message: { success() {} } }) };
+  const successes: string[] = [];
+  hosts.App = { useApp: () => ({ message: { success: (text: string) => successes.push(text) } }) };
   hosts.Collapse = ({ items }: any) => items.map((item: any) => React.createElement("section", { key: item.key }, item.children));
   const mocks = { antd: hosts, "../i18n": { useI18n: () => ({ lang }) }, "../rawArm": { ...api, assembledUrdf: () => "assembled" } };
   const settings = load("../src/components/RawArmSettings.tsx", mocks);
+  const gripper = load("../src/components/RawArmGripper.tsx", { ...mocks, "../meowMotorUi": {} });
+  const preview = load("../src/components/RawArmPreview.tsx", {
+    ...mocks, "./ArmViewer": { ArmViewer: "ArmViewer" }, "./rawArmViewGuides": {},
+  });
+  const motionPreview = { joints: [q], path: [pose.xyz], tcp: pose, duration: 0 };
   const { RawArmPanel } = load("../src/components/RawArmPanel.tsx", {
     ...mocks, "../api": { errMsg: String }, "../canProfile": { isGsUsbSpec: () => false },
-    "../urdfModelLoader": { URDF_ASSET_PRODUCTS: { firefly_y6: { urdfUrl: "arm.urdf" }, gp80: { urdfUrl: "tool.urdf" } } },
-    "./RawArmSettings": settings, "./RawArmPanel.css": {}, "./RawArmGripper": { RawArmGripper: "Gripper" },
-    "../useRawArmPreview": { useRawArmPreview: () => ({}) }, "./RawArmPreview": { RawArmPreview: () => null },
+    "../urdfModelLoader": { URDF_ASSET_PRODUCTS: { firefly_y6: { urdfUrl: "arm.urdf" }, gp80: { urdfUrl: "gp80.urdf" }, gr80: { urdfUrl: "gr80.urdf" } } },
+    "./RawArmSettings": settings, "./RawArmPanel.css": {}, "./RawArmGripper": gripper,
+    "../useRawArmPreview": { useRawArmPreview: () => ({ preview: motionPreview }) }, "./RawArmPreview": preview,
   });
   return {
-    calls, ipc, session, status, storageCalls, defaults,
+    calls, ipc, session, status, storageCalls, defaults, successes, gr80,
     async open() {
       if (node) act(() => node.unmount());
       await act(async () => { node = create(React.createElement(RawArmPanel)); });
@@ -129,11 +137,84 @@ function panel(t: TestContext, lang = "en") {
       item.props.children === label || item.props["aria-label"] === label),
     input: (label: string) => node.root.findAllByType("InputNumber").find((item: any) => item.props["aria-label"] === label),
     get settings() { return node.root.findByType(settings.RawArmSettings).props; },
-    get gripper() { return node.root.findByType("Gripper").props; },
+    get gripper() { return node.root.findByType(gripper.RawArmGripper).props; },
+    get gripperSlider() { return node.root.findByType(gripper.RawArmGripper).findByType("Slider").props; },
+    get gripperTargetInput() { return node.root.findByType(gripper.RawArmGripper).findAllByType("InputNumber")[0].props; },
+    get gripperReadout() { return node.root.findByType(gripper.RawArmGripper).findByProps({ className: "raw-arm__detail" }).children; },
+    get viewer() { return node.root.findByType("ArmViewer").props; },
     get paragraphs() { return node.root.findAllByType("p").map((item: any) => item.props.children); },
     get alerts() { return node.root.findAllByType("Alert").map((item: any) => item.props.message); },
   };
 }
+
+for (const { name, kind, open, displayPerJoint, commandPerJoint } of [
+  { name: "GR80", kind: "gr80", open: -0.266, displayPerJoint: 1, commandPerJoint: 1 },
+  { name: "legacy GR80", kind: "gr80", open: 0.6, displayPerJoint: 1, commandPerJoint: 1 },
+  { name: "GP80", kind: "gp80", open: 0.04, displayPerJoint: 2000, commandPerJoint: 2 },
+]) {
+  test(`${name} previews and commands its model's gripper endpoints and midpoint`, async t => {
+    const p = panel(t);
+    p.session.model.tool = { kind, closed: 0, open, joint: {
+      name: kind === "gr80" ? "jaw_joint1" : "finger_joint1", lower: Math.min(0, open), upper: Math.max(0, open),
+    } };
+    p.ipc.raw_arm_session = () => p.session;
+    p.ipc.raw_arm_move_gripper = () => undefined;
+    p.status.mode = "hold";
+    await p.open();
+    const execute = () => act(async () => { p.button("Execute gripper target").props.onClick(); });
+    for (const [label, position] of [["Open", open], ["Closed", 0]] as const) {
+      act(() => p.button(label).props.onClick());
+      assert.equal(p.viewer.previewQ.at(-1), position);
+      assert.equal(p.gripperSlider.value, position * displayPerJoint);
+      await execute();
+    }
+    act(() => p.gripperTargetInput.onChange(open * displayPerJoint / 2));
+    assert.equal(p.viewer.previewQ.at(-1), open / 2);
+    await execute();
+    assert.deepEqual(p.calls.filter(c => c.command === "raw_arm_move_gripper").map(c => c.args.motion.target),
+      ["open", "closed", { position: open * commandPerJoint / 2 }]);
+  });
+}
+
+test("GR80 shows the measured overshoot and renders the clamped position", async t => {
+  const p = panel(t);
+  p.session.model.tool = p.gr80;
+  p.ipc.raw_arm_session = () => p.session;
+  p.status.feedback.tool = { position: -0.27, model_position: p.gr80.open };
+  await p.open();
+  assert.ok(p.gripperReadout.includes("-0.270 rad"));
+  assert.equal(p.gripperSlider.value, p.gr80.open);
+  assert.equal(p.viewer.q.at(-1), p.gr80.open);
+  assert.equal(p.viewer.previewQ.at(-1), p.gr80.open);
+});
+
+test("manual fault clearing locks the bus controls, reports nodes and leaves the arm offline", async t => {
+  const p = panel(t);
+  const pending = deferred<number[]>();
+  p.ipc.raw_arm_clear_errors = () => pending.promise;
+  await p.open();
+  const clear = () => p.button("Clear motor errors");
+  const connect = () => p.button("Connect and initialize");
+  assert.equal(clear().props.disabled, false);
+  const before = p.calls.length;
+  act(() => { clear().props.onClick(); clear().props.onClick(); connect().props.onClick(); });
+  assert.equal(clear().props.loading, true);
+  assert.equal(connect().props.disabled, true);
+  assert.deepEqual(p.calls.slice(before), [{ command: "raw_arm_clear_errors",
+    args: { iface: "can0", dataBitrate: 5000000, installation: p.defaults.installation } }]);
+  await act(async () => { pending.resolve([3, 15]); });
+  assert.deepEqual(p.successes, ["Cleared motor errors on nodes 0x03, 0x0F"]);
+  assert.equal(connect().props.disabled, false);
+  p.ipc.raw_arm_clear_errors = () => { throw new Error("node 0x03 is active"); };
+  await act(async () => { clear().props.onClick(); });
+  assert.ok(p.alerts.some((alert: string) => alert.includes("node 0x03 is active")));
+  p.ipc.raw_arm_clear_errors = () => [];
+  await act(async () => { clear().props.onClick(); });
+  assert.equal(p.successes.at(-1), "No motor errors detected");
+  assert.deepEqual(p.alerts, []);
+  await act(async () => { connect().props.onClick(); });
+  assert.equal(clear().props.disabled, true);
+});
 
 for (const { version, foldedJ3, lang } of [
   { version: "current", foldedJ3: 1.57, lang: "zh" },
@@ -168,6 +249,7 @@ for (const { version, foldedJ3, lang } of [
 test("opening starts with source defaults, reconnect keeps edits, and a live session restores its effective settings", async t => {
   const p = panel(t);
   await p.open();
+  assert.equal(p.settings.toolKind, "gr80");
   const expected = p.settings.prefs;
   assert.deepEqual(expected.installation.direction, [-1, -1, 1, 1, 1, 1]);
   assert.deepEqual(expected.installation.offset, Array(6).fill(0));
@@ -191,6 +273,7 @@ test("opening starts with source defaults, reconnect keeps edits, and a live ses
   const before = p.calls.length;
   await p.open();
   assert.deepEqual(p.settings.prefs, edited);
+  assert.equal(p.settings.toolKind, "gp80");
   assert.deepEqual(p.calls.slice(before).map(c => c.command), ["raw_arm_session", "raw_arm_status"]);
   assert.deepEqual(p.storageCalls, []);
 });
@@ -221,7 +304,7 @@ test("reconnect retains gripper settings and keeps gravity drafts separate from 
   assert.deepEqual(p.gripper.settings, editedGripper);
   await click("Disconnect");
   await p.open();
-  assert.deepEqual(p.gripper.settings, { speed: 10, acceleration: 20, torque: 120 });
+  assert.deepEqual(p.gripper.settings, { speed: 0.3, acceleration: 0.6, torque: 120 });
   assert.equal(gravity().props.value, 1);
 });
 

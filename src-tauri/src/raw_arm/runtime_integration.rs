@@ -1,9 +1,9 @@
-//! Wire-level regression for the app command loop with a stationary Y6 and GP80.
+//! Wire-level regression tests for the Y6 and its grippers.
 use super::*;
-use crate::raw_arm::{commands, model};
+use crate::raw_arm::{clear_errors::clear_errors, commands, initialize_arm, model, GripperMotion};
 use async_trait::async_trait;
 use can_transport::{CanBus, CanCapabilities, CanFilter, CanFrame, CanIoError, CanRx};
-use hex_motor::meow_motor::{PRODUCT_CODE_4310, VENDOR_ID};
+use hex_motor::meow_motor::{SignedQ8_24, PRODUCT_CODE_4310, VENDOR_ID};
 use std::{collections::HashMap, sync::Mutex};
 use tokio::sync::{mpsc, oneshot};
 
@@ -14,11 +14,28 @@ const CAL_AXIS: u8 = 3;
 const SERIAL: u32 = 0x0111_b49a;
 const FACTORY_WORDS: [u32; 7] = [0x0106_61b2, 0x89ab_cdef, 0x0123_4567, 0x1ccd_3800, 0, 0, 0];
 
+#[derive(Debug, PartialEq, Eq)]
+enum Request {
+    Nmt(u8),
+    Sdo([u8; 8]),
+    HostPdo(u32, Vec<u8>),
+}
+
+const CLEAR_COMMAND: Request = Request::Sdo([0x2f, 0x01, 0x44, 0, 0xff, 0, 0, 0]);
+
 #[derive(Default)]
 struct Drives {
     nmt: [u8; 16],
     mode: [u8; 16],
+    tool_position: i32,
+    detail: [u16; 16],
+    persistent_detail: Option<u8>,
+    relatch_after_readback: Option<u8>,
+    unsupported_product: Option<u8>,
+    offline_node: Option<u8>,
     dictionary: HashMap<(u8, u16, u8), Vec<u8>>,
+    requests: [Vec<Request>; 16],
+    hold_clear_replies: Option<mpsc::UnboundedSender<CanFrame>>,
     calibration_reads: [u32; 16],
     fail_next_j3_read: bool,
     // Withhold the target readback after the gripper has already entered PP.
@@ -46,14 +63,19 @@ impl Drives {
     }
 
     fn sdo(&mut self, node: u8, data: &[u8]) -> Option<CanFrame> {
+        let slot = usize::from(node);
+        self.requests[slot].push(Request::Sdo(data.try_into().unwrap()));
+        if self.offline_node == Some(node) {
+            return None;
+        }
         let index = u16::from_le_bytes([data[1], data[2]]);
         let sub = data[3];
-        let slot = usize::from(node);
         let mut reply = [0; 8];
         reply[1..4].copy_from_slice(&data[1..4]);
         if data[0] == 0x40 {
             let value = match (index, sub) {
                 (0x1018, 1) => VENDOR_ID.to_le_bytes().to_vec(),
+                (0x1018, 2) if self.unsupported_product == Some(node) => vec![0; 4],
                 (0x1018, 2) => PRODUCT_CODE_4310.to_le_bytes().to_vec(),
                 (0x1018, 3) => 1u32.to_le_bytes().to_vec(),
                 (0x1018, 4) => (if node == CAL_AXIS {
@@ -70,7 +92,16 @@ impl Drives {
                 (0x2001, 3) => 5_000_000u32.to_le_bytes().to_vec(),
                 (0x2001, 4) => vec![1],
                 (0x4402, 0) => vec![self.mode[slot]],
-                (0x453f | 0x4572, 0) if !self.dictionary.contains_key(&(node, index, sub)) => {
+                (0x453f, 0) => {
+                    let observed = self.detail[slot];
+                    // Reassert a fault just after confirming a successful clear.
+                    if self.relatch_after_readback == Some(node) && self.mode[slot] == 0 {
+                        self.mode[slot] = 0xa1;
+                        self.detail[slot] = 0x80;
+                    }
+                    observed.to_le_bytes().to_vec()
+                }
+                (0x4572, 0) if !self.dictionary.contains_key(&(node, index, sub)) => {
                     vec![0; 2]
                 }
                 (0x4001, 0) => {
@@ -97,12 +128,25 @@ impl Drives {
             let len = 4 - usize::from((data[0] >> 2) & 3);
             self.dictionary
                 .insert((node, index, sub), data[4..4 + len].to_vec());
-            if index == 0x4401 {
-                self.mode[slot] = data[4];
+            if (index, sub) == (0x4401, 0) {
+                if data[4] == 0xff {
+                    self.mode[slot] = 0;
+                    if self.persistent_detail != Some(node) {
+                        self.detail[slot] = 0;
+                    }
+                } else {
+                    self.mode[slot] = data[4];
+                }
             }
             reply[0] = 0x60;
         }
         let frame = CanFrame::new_data(0x580 + u16::from(node), &reply).unwrap();
+        if self.requests[slot].last() == Some(&CLEAR_COMMAND) {
+            if let Some(held) = &self.hold_clear_replies {
+                held.send(frame).unwrap();
+                return None;
+            }
+        }
         if node == TOOL && index == 0x457a && data[0] == 0x40 {
             if let Some(seen) = self.delay_target.take() {
                 seen.send(frame).unwrap();
@@ -134,11 +178,17 @@ impl Network {
             stamp = stamp.wrapping_add(4000);
             let drives = self.drives.lock().unwrap();
             for node in NODES {
+                if drives.offline_node == Some(node) {
+                    continue;
+                }
                 let slot = usize::from(node);
                 let id = u16::from(node);
                 self.emit(CanFrame::new_data(0x700 + id, &[drives.nmt[slot]]).unwrap());
                 if drives.nmt[slot] == 5 {
                     let mut position = [0; 8];
+                    if node == TOOL {
+                        position[..4].copy_from_slice(&drives.tool_position.to_le_bytes());
+                    }
                     position[4..6].copy_from_slice(&stamp.to_le_bytes());
                     self.emit(CanFrame::new_fd(0x180 + id, &position, true).unwrap());
                     self.emit(
@@ -189,6 +239,7 @@ impl CanBus for Network {
         let mut drives = self.drives.lock().unwrap();
         match frame.id().raw() {
             0 => {
+                drives.requests[usize::from(data[1])].push(Request::Nmt(data[0]));
                 let state = match data[0] {
                     0x80 => 127,
                     1 => 5,
@@ -197,13 +248,18 @@ impl CanBus for Network {
                 drives.nmt[usize::from(data[1])] = state;
                 self.emit(CanFrame::new_data(0x700 + u16::from(data[1]), &[state]).unwrap());
             }
-            0x28a => drives.mode[1..=6].copy_from_slice(data),
+            id @ (0x18a | 0x28a) => {
+                drives.requests[0].push(Request::HostPdo(id, data.to_vec()));
+                if id == 0x28a {
+                    drives.mode[1..=6].copy_from_slice(data);
+                }
+            }
             id @ 0x601..=0x67f => {
                 if let Some(reply) = drives.sdo((id - 0x600) as u8, data) {
                     self.emit(reply);
                 }
             }
-            0x18a | 0x70a => {}
+            0x70a => {}
             id => panic!("unexpected CAN ID {id:#x}"),
         }
         Ok(())
@@ -226,12 +282,381 @@ fn product(name: &str) -> String {
 }
 
 #[tokio::test]
+async fn gr80_feedback_and_commands_follow_negative_motor_turns_when_opening() {
+    let can = Arc::new(Network::default());
+    let open = -0.266;
+    let rad_per_rev = 2.4;
+    let open_position = SignedQ8_24::from_revolutions(open / rad_per_rev).unwrap();
+    {
+        let mut drives = can.drives.lock().unwrap();
+        drives.nmt.fill(127);
+        drives.tool_position = open_position.raw();
+    }
+    let feedback_task = tokio::spawn(can.clone().feedback());
+    let (model, info) = model::load(&product("firefly_y6"), Some(&product("gr80"))).unwrap();
+    let installation = Installation {
+        direction: [1; AXES],
+        offset: info.home,
+        factor: [Some(1.); AXES],
+        max_torque_permille: [None; AXES],
+        finger_m_per_rev: 0.04,
+        finger_offset_m: 0.,
+        jaw_rad_per_rev: rad_per_rev,
+        jaw_offset_rad: 0.,
+    };
+    let mut arm = ArmBus::new(
+        can.clone(),
+        installation.bus_config(Some(ToolKind::Gr80)).unwrap(),
+    )
+    .unwrap();
+    arm.initialize().await.unwrap();
+    let (axes, _) = installation.axes(&arm, &model).await;
+    let mut servo = arm.enable_hold(model, axes).await.unwrap();
+    let measured = ToolFeedback::read(&servo, ToolKind::Gr80).unwrap().position;
+    let encoder_count = rad_per_rev / f64::from(1 << SignedQ8_24::FRACTIONAL_BITS);
+    assert!(
+        (measured - open).abs() <= encoder_count,
+        "measured {measured}"
+    );
+    let motion = |target| -> GripperMotion {
+        serde_json::from_value(serde_json::json!({
+            "kind": "gr80", "target": target, "speed": 0.3, "acceleration": 0.6, "max_torque_permille": 120
+        })).unwrap()
+    };
+    for (target, angle) in [
+        (serde_json::json!("closed"), 0.),
+        (serde_json::json!({"position": -0.133}), -0.133),
+        (serde_json::json!("open"), open),
+    ] {
+        motion(target)
+            .execute(&mut servo, info.tool.as_ref(), PERIOD)
+            .await
+            .unwrap();
+        let expected = SignedQ8_24::from_revolutions(angle / rad_per_rev)
+            .unwrap()
+            .raw()
+            .to_le_bytes();
+        assert_eq!(
+            can.drives.lock().unwrap().dictionary[&(TOOL, 0x457a, 0)],
+            expected
+        );
+    }
+    let err = motion(serde_json::json!({"position": -0.270}))
+        .execute(&mut servo, info.tool.as_ref(), PERIOD)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("jaw_joint1 position -0.27 outside"),
+        "{err}"
+    );
+    assert_eq!(
+        can.drives.lock().unwrap().dictionary[&(TOOL, 0x457a, 0)],
+        open_position.to_le_bytes()
+    );
+    feedback_task.abort();
+}
+
+#[tokio::test]
+async fn gr80_float_accepts_feedback_at_both_tolerance_limits() {
+    for (endpoint, direction) in [(-0.266, -1.), (0., 1.)] {
+        let boundary = endpoint + direction * 0.005;
+        let can = Arc::new(Network::default());
+        can.drives.lock().unwrap().nmt.fill(127);
+        let source = tokio::spawn(can.clone().feedback());
+        let (mut model, info) =
+            model::load(&product("firefly_y6"), Some(&product("gr80"))).unwrap();
+        // Zero encoder counts gives the exact boundary without rounding it to Q8.24.
+        let installation = Installation {
+            direction: [1; AXES],
+            offset: info.home,
+            factor: [Some(1.); AXES],
+            max_torque_permille: [None; AXES],
+            finger_m_per_rev: 0.04,
+            finger_offset_m: 0.,
+            jaw_rad_per_rev: 1.,
+            jaw_offset_rad: boundary,
+        };
+        let config = installation.bus_config(Some(ToolKind::Gr80)).unwrap();
+        let encoder = config.tool.unwrap().encoder;
+        let mut bus = ArmBus::new(can.clone(), config).unwrap();
+        bus.initialize().await.unwrap();
+        let (axes, _) = installation.axes(&bus, &model).await;
+        let feedback = monitor(&bus, &mut model, &axes, encoder)
+            .unwrap()
+            .tool
+            .unwrap();
+        assert_eq!(
+            (feedback.position, feedback.model_position),
+            (boundary, endpoint)
+        );
+        for offset in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let invalid = ToolEncoder {
+                offset,
+                ..encoder.unwrap()
+            };
+            assert!(monitor(&bus, &mut model, &axes, Some(invalid)).is_err());
+        }
+        let gains = Gains {
+            kp: [0.; AXES],
+            kd: [0.; AXES],
+            damping: 0.1,
+        };
+        let mut servo = bus
+            .enable_hold(model, gains.apply(&axes, Control::Float).unwrap())
+            .await
+            .unwrap();
+        servo.tick().await.unwrap();
+        assert_eq!(servo.gr80_state().unwrap().angle_rad, boundary);
+        assert_eq!(servo.model().tool().unwrap().positions(), &[endpoint]);
+
+        let inward = SignedQ8_24::from_revolutions(-direction * 0.125).unwrap();
+        can.drives.lock().unwrap().tool_position = inward.raw();
+        tokio::time::sleep(PERIOD * 5).await;
+        servo.tick().await.unwrap();
+        assert_eq!(
+            servo.model().tool().unwrap().positions(),
+            &[boundary + inward.to_revolutions()]
+        );
+        can.drives.lock().unwrap().tool_position = direction as i32;
+        tokio::time::sleep(PERIOD * 5).await;
+        assert!(servo.gr80_state().is_err());
+        assert!(servo.tick().await.is_err());
+        source.abort();
+    }
+}
+
+#[tokio::test]
+async fn healthy_connect_uses_the_original_initialization_protocol() {
+    let config = BusConfig::firefly_y6(Some(TOOL));
+    let baseline = Arc::new(Network::default());
+    let actual = Arc::new(Network::default());
+    baseline.drives.lock().unwrap().nmt.fill(127);
+    actual.drives.lock().unwrap().nmt.fill(127);
+    let baseline_feedback = tokio::spawn(baseline.clone().feedback());
+    let actual_feedback = tokio::spawn(actual.clone().feedback());
+    let mut original = ArmBus::new(baseline.clone(), config.clone()).unwrap();
+    original.initialize().await.unwrap();
+    let _arm = initialize_arm(actual.clone(), config, &[]).await.unwrap();
+
+    // Include all SDO reads and writes, NMT commands and any host PDO. Only
+    // scheduling between independent nodes and periodic heartbeats may vary.
+    let baseline = baseline.drives.lock().unwrap();
+    let actual = actual.drives.lock().unwrap();
+    for (node, (expected, observed)) in baseline.requests.iter().zip(&actual.requests).enumerate() {
+        assert_eq!(
+            observed.len(),
+            expected.len(),
+            "node {node:#04x} request count"
+        );
+        for (index, (got, want)) in observed.iter().zip(expected).enumerate() {
+            assert_eq!(got, want, "node {node:#04x} request {index}");
+        }
+    }
+    baseline_feedback.abort();
+    actual_feedback.abort();
+}
+
+#[tokio::test]
+async fn arm_and_tool_clear_requests_can_both_be_outstanding() {
+    for automatic in [false, true] {
+        let can = Arc::new(Network::default());
+        let (hold, mut replies) = mpsc::unbounded_channel();
+        {
+            let mut drives = can.drives.lock().unwrap();
+            drives.nmt.fill(127);
+            drives.mode[2] = 0xa1;
+            drives.detail[usize::from(TOOL)] = 0x80;
+            drives.hold_clear_replies = Some(hold);
+        }
+        let feedback = tokio::spawn(can.clone().feedback());
+        let config = BusConfig::firefly_y6(Some(TOOL));
+        let action = async {
+            if automatic {
+                initialize_arm(can.clone(), config, &[]).await.unwrap();
+            } else {
+                assert_eq!(clear_errors(can.clone(), &config).await.unwrap(), [2, TOOL]);
+            }
+        };
+        let acknowledge = async {
+            let first = replies.recv().await.unwrap();
+            let second = replies.recv().await.unwrap();
+            let mut ids = [first.id().raw(), second.id().raw()];
+            ids.sort_unstable();
+            assert_eq!(ids, [0x582, 0x580 + u32::from(TOOL)]);
+            can.emit(second);
+            can.emit(first);
+        };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(action, acknowledge);
+        })
+        .await
+        .expect("both clear requests must be sent before either reply is delivered");
+        feedback.abort();
+    }
+}
+
+#[tokio::test]
+async fn fault_reappearing_after_clear_stops_the_initialization_retry() {
+    let can = Arc::new(Network::default());
+    {
+        let mut drives = can.drives.lock().unwrap();
+        drives.nmt.fill(127);
+        drives.mode[2] = 0xa1;
+        drives.detail[2] = 0x80;
+        drives.relatch_after_readback = Some(2);
+    }
+    let feedback = tokio::spawn(can.clone().feedback());
+    let result = tokio::time::timeout(
+        Duration::from_secs(3),
+        initialize_arm(can.clone(), BusConfig::firefly_y6(None), &[]),
+    )
+    .await
+    .expect("a recurring fault must terminate the retry");
+    let error = result.err().expect("the retry must report the fault");
+    assert!(
+        error.contains("0x02") && error.contains("0x0080"),
+        "{error}"
+    );
+    let drives = can.drives.lock().unwrap();
+    let clears = drives.requests[2]
+        .iter()
+        .filter(|cmd| **cmd == CLEAR_COMMAND)
+        .count();
+    assert_eq!(clears, 1, "only one recovery pass is allowed");
+    assert_eq!(drives.dictionary.len(), 1, "no PDO configuration may start");
+    feedback.abort();
+}
+
+#[tokio::test]
+async fn manual_clear_only_writes_faulted_mounted_nodes_without_configuring_drives() {
+    let can = Arc::new(Network::default());
+    {
+        let mut drives = can.drives.lock().unwrap();
+        drives.nmt.fill(127);
+        drives.detail[2] = 0x80;
+        drives.mode[usize::from(TOOL)] = 0xa1;
+    }
+    let feedback = tokio::spawn(can.clone().feedback());
+    let bare = BusConfig::firefly_y6(None);
+    assert_eq!(clear_errors(can.clone(), &bare).await.unwrap(), vec![2]);
+    assert!(clear_errors(can.clone(), &bare).await.unwrap().is_empty());
+    {
+        let drives = can.drives.lock().unwrap();
+        assert_eq!(drives.mode[usize::from(TOOL)], 0xa1);
+        assert_eq!(drives.dictionary.len(), 1);
+        assert_eq!(drives.dictionary[&(2, 0x4401, 0)], [0xff]);
+        assert!(drives.nmt.iter().all(|&state| state == 127));
+    }
+    let mounted = BusConfig::firefly_y6(Some(TOOL));
+    assert_eq!(
+        clear_errors(can.clone(), &mounted).await.unwrap(),
+        vec![TOOL]
+    );
+    feedback.abort();
+}
+
+// J1 is faulted while another configured node is active or unreachable. The
+// original preflight reads J1 once; it must not be probed again for recovery.
+async fn assert_mixed_failure_stops_after_preflight(can: &Arc<Network>, config: &BusConfig) {
+    can.drives.lock().unwrap().requests[1].clear();
+    assert!(initialize_arm(can.clone(), config.clone(), &[])
+        .await
+        .is_err());
+    let drives = can.drives.lock().unwrap();
+    let mode_read = Request::Sdo([0x40, 0x02, 0x44, 0, 0, 0, 0, 0]);
+    assert_eq!(
+        drives.requests[1]
+            .iter()
+            .filter(|cmd| **cmd == mode_read)
+            .count(),
+        1
+    );
+    assert!(drives.dictionary.is_empty());
+}
+
+#[tokio::test]
+async fn missing_or_unrecognized_tool_blocks_all_writes_and_allows_retry() {
+    let can = Arc::new(Network::default());
+    {
+        let mut drives = can.drives.lock().unwrap();
+        drives.nmt.fill(127);
+        drives.mode[1] = 0xa1;
+        drives.offline_node = Some(TOOL);
+    }
+    let feedback = tokio::spawn(can.clone().feedback());
+    let config = BusConfig::firefly_y6(Some(TOOL));
+    assert_mixed_failure_stops_after_preflight(&can, &config).await;
+    let error = clear_errors(can.clone(), &config).await.unwrap_err();
+    assert!(format!("{error:#}").contains("0x0F"), "{error:#}");
+    {
+        let mut drives = can.drives.lock().unwrap();
+        assert!(drives.dictionary.is_empty());
+        drives.offline_node = None;
+        drives.unsupported_product = Some(TOOL);
+    }
+    let error = clear_errors(can.clone(), &config).await.unwrap_err();
+    assert!(format!("{error:#}").contains("0x0F"), "{error:#}");
+    {
+        let mut drives = can.drives.lock().unwrap();
+        assert!(drives.dictionary.is_empty());
+        drives.unsupported_product = None;
+    }
+    assert_eq!(clear_errors(can.clone(), &config).await.unwrap(), vec![1]);
+    feedback.abort();
+}
+
+#[tokio::test]
+async fn clear_rejects_active_drives_and_unconfirmed_detail() {
+    let can = Arc::new(Network::default());
+    {
+        let mut drives = can.drives.lock().unwrap();
+        drives.nmt.fill(127);
+        drives.mode[1] = 0xa2;
+        drives.mode[2] = 4;
+        drives.detail[2] = 0x80;
+    }
+    let feedback = tokio::spawn(can.clone().feedback());
+    let config = BusConfig::firefly_y6(None);
+    assert_mixed_failure_stops_after_preflight(&can, &config).await;
+    let error = clear_errors(can.clone(), &config).await.unwrap_err();
+    assert!(format!("{error:#}").contains("0x02"), "{error:#}");
+    {
+        let mut drives = can.drives.lock().unwrap();
+        assert!(drives.dictionary.is_empty());
+        assert_eq!(drives.mode[1], 0xa2);
+        assert_eq!(drives.mode[2], 4);
+        drives.mode[1] = 0;
+        drives.mode[2] = 0xa1;
+        drives.persistent_detail = Some(2);
+    }
+    let error = initialize_arm(can.clone(), config, &[])
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        error.contains("0x02") && error.contains("0x0080"),
+        "{error}"
+    );
+    {
+        let drives = can.drives.lock().unwrap();
+        assert_eq!(drives.dictionary.len(), 1);
+        assert_eq!(drives.dictionary[&(2, 0x4401, 0)], [0xff]);
+        assert_eq!(drives.mode[2], 0);
+        assert_ne!(drives.detail[2], 0);
+    }
+    feedback.abort();
+}
+
+#[tokio::test]
 async fn reread_one_axis_then_brake_and_release_during_delayed_gripper_readback() {
     let can = Arc::new(Network::default());
     {
         let mut drives = can.drives.lock().unwrap();
         drives.nmt.fill(127);
         drives.fail_next_j3_read = true;
+        drives.mode[usize::from(CAL_AXIS)] = 0xa1;
+        drives.detail[usize::from(TOOL)] = 0x80;
     }
     let feedback_task = tokio::spawn(can.clone().feedback());
     let (model, info) = model::load(&product("firefly_y6"), Some(&product("gp80"))).unwrap();
@@ -246,9 +671,8 @@ async fn reread_one_axis_then_brake_and_release_during_delayed_gripper_readback(
         jaw_offset_rad: 0.,
     };
     let config = installation.bus_config(Some(ToolKind::Gp80)).unwrap();
-    let tool = (ToolKind::Gp80, config.tool.unwrap().encoder.unwrap());
-    let mut arm = ArmBus::new(can.clone(), config).unwrap();
-    arm.initialize().await.unwrap();
+    let tool = (info.tool.unwrap(), config.tool.unwrap().encoder.unwrap());
+    let arm = initialize_arm(can.clone(), config, &[]).await.unwrap();
     {
         let drives = can.drives.lock().unwrap();
         for node in 1..=6 {

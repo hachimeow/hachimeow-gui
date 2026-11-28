@@ -29,11 +29,11 @@ export function RawArmPreview({ model, xml, preview, feedback, toolTarget, onRea
     return () => window.clearTimeout(timer);
   }, [preview, play, scrubbing]);
   const names = useMemo(() => [...model.joints.map(j => j.name), ...(model.tool ? [`ee_${model.tool.joint.name}`] : [])], [model]);
-  const measured = feedback?.tool?.position ?? 0;
-  const ghost = preview ? [...samplePreview(preview, fraction), ...(model.tool ? [toolTarget ?? measured] : [])] : null;
+  const toolPosition = feedback?.tool?.model_position ?? model.tool?.closed ?? 0;
+  const ghost = preview ? [...samplePreview(preview, fraction), ...(model.tool ? [toolTarget ?? toolPosition] : [])] : null;
   return <>
     <div className="raw-arm__viewport">
-      <ArmViewer jointNames={names} q={feedback ? [...feedback.q, ...(model.tool ? [measured] : [])] : []}
+      <ArmViewer jointNames={names} q={feedback ? [...feedback.q, ...(model.tool ? [toolPosition] : [])] : []}
         showActual={!!feedback} measuredJoints gravity={gravity} urdfXml={xml}
         previewQ={ghost} tcpPath={preview?.path} createOverlay={createRawArmViewGuides} onModelReady={onReady} />
       <span className="raw-arm__axes-caption">{zh ? "基座坐标系" : "Base frame"}</span>

@@ -253,6 +253,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             raw_arm::raw_arm_model,
             raw_arm::raw_arm_connect,
+            raw_arm::raw_arm_clear_errors,
             raw_arm::raw_arm_session,
             raw_arm::raw_arm_disconnect,
             raw_arm::raw_arm_status,

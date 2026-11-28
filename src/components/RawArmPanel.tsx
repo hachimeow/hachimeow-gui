@@ -13,6 +13,7 @@ import "./RawArmPanel.css";
 
 interface OpenModel { info: RawModel; xml: string }
 interface Source { xml: string; name: string }
+type Operation = "normal" | "enable" | "connection" | "clearErrors";
 
 function isGravityScale(value: number | null): value is number {
   return value !== null && Number.isFinite(value) && value >= 0;
@@ -40,7 +41,7 @@ export function RawArmPanel() {
   const { lang } = useI18n();
   const zh = lang === "zh";
   const { message } = App.useApp();
-  const [assembly, setAssembly] = useState<ToolKind | "bare">("gp80");
+  const [assembly, setAssembly] = useState<ToolKind | "bare">("gr80");
   const [toolTarget, setToolTarget] = useState<number | null>(null);
   const [gripperSettings, setGripperSettings] = useState<Record<ToolKind, GripperSettings>>({
     gp80: { speed: 10, acceleration: 20, torque: 120 },
@@ -55,7 +56,7 @@ export function RawArmPanel() {
   const [bitrate, setBitrate] = useState(5_000_000);
   const [connected, setConnected] = useState(false);
   const [initializedView, setInitializedView] = useState(false);
-  const [operation, setOperation] = useState<"normal" | "enable" | null>(null);
+  const [operation, setOperation] = useState<Operation | null>(null);
   const busyRef = useRef(false);
   const [priority, setPriority] = useState<"brake" | "release" | null>(null);
   const priorityRef = useRef(priority);
@@ -182,10 +183,10 @@ export function RawArmPanel() {
     [model, target, prefs.limits, available, connected, revision]);
   const { preview, executablePreview, planError } = useRawArmPreview(request, measuredTarget?.q, zh);
 
-  async function action(run: () => Promise<void>, mayEnable = false) {
+  async function action(run: () => Promise<void>, kind: Operation = "normal") {
     if (busyRef.current || priorityRef.current) return;
     const generation = actionGeneration.current;
-    busyRef.current = true; setOperation(mayEnable ? "enable" : "normal"); setCommandError("");
+    busyRef.current = true; setOperation(kind); setCommandError("");
     try { await run(); } catch (e) { if (generation === actionGeneration.current) setCommandError(errMsg(e)); }
     finally { busyRef.current = false; setOperation(null); }
   }
@@ -221,6 +222,15 @@ export function RawArmPanel() {
   async function connect() {
     const factors = await rawArm.connect(iface.trim(), bitrate, prefs.installation, prefs.goalTolerance, prefs.gains, prefs.limits, retainedScale);
     setFactory(factors); seedFromBus.current = true; setConnected(true);
+  }
+  async function clearErrors() {
+    const cleared = await rawArm.clearErrors(iface.trim(), bitrate, prefs.installation);
+    if (cleared.length === 0) {
+      message.success(zh ? "未检测到电机错误" : "No motor errors detected");
+      return;
+    }
+    const nodes = cleared.map(id => `0x${id.toString(16).toUpperCase().padStart(2, "0")}`).join(zh ? "、" : ", ");
+    message.success(zh ? `已清除节点 ${nodes} 的电机错误` : `Cleared motor errors on nodes ${nodes}`);
   }
   async function disconnect() {
     await rawArm.disconnect();
@@ -279,15 +289,17 @@ export function RawArmPanel() {
         const file = e.currentTarget.files?.[0]; e.currentTarget.value = ""; if (file) void action(() => openFile(file));
       }} />
       {Object.keys(sources).length > 0 && <Button disabled={locked} onClick={() => { clearModelView(); setSources({}); }}>{zh ? "恢复内置模型" : "Use bundled models"}</Button>}
-      <Button type={connected ? "default" : "primary"} loading={busy && !connected} disabled={busy || (!connected && (!model || !iface.trim()))}
-        onClick={() => void action(connected ? disconnect : connect)}>
+      <Button type={connected ? "default" : "primary"} loading={operation === "connection"} disabled={busy || (!connected && (!model || !iface.trim()))}
+        onClick={() => void action(connected ? disconnect : connect, "connection")}>
         {connected ? (zh ? "断开" : "Disconnect") : (zh ? "连接并初始化" : "Connect and initialize")}
       </Button>
+      <Button loading={operation === "clearErrors"} disabled={locked || !model || !iface.trim()}
+        onClick={() => void action(clearErrors, "clearErrors")}>{zh ? "清除电机错误" : "Clear motor errors"}</Button>
       <Tag color={connected ? "cyan" : "default"}>{modeText}</Tag>
     </div>
     <p className="raw-arm__detail">{zh
-      ? "初始化前，请停止这条 CAN 总线上的 hex-controller 和其他电机控制程序。"
-      : "Stop hex-controller and other motor control programs on this CAN bus before initializing."}</p>
+      ? "清错或初始化前，请停止这条 CAN 总线上的 hex-controller 和其他电机控制程序。"
+      : "Stop hex-controller and other motor control programs on this CAN bus before clearing errors or initializing."}</p>
     {modelError && <Alert type="error" showIcon message={modelError} />}
     {(commandError || status?.error) && <Alert type="error" showIcon message={[commandError, status?.error].filter(Boolean).join(" · ")} />}
     {blockedAxes.length > 0 && <Alert type="warning" showIcon message={zh
@@ -335,16 +347,16 @@ export function RawArmPanel() {
             if (measuredTarget) seed(measuredTarget.q, measuredTarget.tcp); else if (model) seed(model.info.home, model.info.tcp);
           }}>{connected ? (zh ? "取实测位姿" : "Use measured pose") : (zh ? "取参考位姿" : "Use reference pose")}</Button>
           <Button type="primary" disabled={busy || !connected || !feedback || !executablePreview || !modelReady || blockedAxes.length > 0 || (mode !== "hold" && mode !== "monitor")}
-            onClick={() => { if (executablePreview) void action(() => rawArm.execute(executablePreview.id, prefs.gains), true); }}>{zh ? "从当前位置移至目标" : "Move to target from current pose"}</Button>
+            onClick={() => { if (executablePreview) void action(() => rawArm.execute(executablePreview.id, prefs.gains), "enable"); }}>{zh ? "从当前位置移至目标" : "Move to target from current pose"}</Button>
           <Button disabled={!connected || priority !== null || mode !== "hold"} onClick={() => void priorityAction("brake")}>
             {zh ? "减速并保持" : "Brake and hold"}
           </Button>
         </Space>
         <h3>{zh ? "重力补偿" : "Gravity compensation"}</h3>
         <Space wrap>
-          <Button disabled={!connected || busy || blockedAxes.length > 0} onClick={() => void action(() => control("hold"), true)}>{zh ? "保持当前位置" : "Hold current pose"}</Button>
+          <Button disabled={!connected || busy || blockedAxes.length > 0} onClick={() => void action(() => control("hold"), "enable")}>{zh ? "保持当前位置" : "Hold current pose"}</Button>
           <Button disabled={!connected || !status || busy || blockedAxes.length > 0} type={mode === "float" ? "primary" : "default"}
-            onClick={() => void action(() => control("float"), true)}>{zh ? "零重力拖动" : "Zero-gravity hand-guiding"}</Button>
+            onClick={() => void action(() => control("float"), "enable")}>{zh ? "零重力拖动" : "Zero-gravity hand-guiding"}</Button>
           <Button danger disabled={!connected || priority === "release" || (mode === "monitor" && operation !== "enable")}
             onClick={() => void priorityAction("release")}>{model?.info.tool ? (zh ? "机械臂与夹爪失能" : "Release arm and gripper") : (zh ? "手动失能" : "Release drives")}</Button>
         </Space>

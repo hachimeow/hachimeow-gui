@@ -21,6 +21,8 @@ pub(crate) enum ToolKind {
 pub(crate) struct ToolInfo {
     pub(super) kind: ToolKind,
     joint: JointInfo,
+    pub(super) closed: f64,
+    pub(super) open: f64,
 }
 
 pub(super) fn load(arm_xml: &str, tool_xml: Option<&str>) -> anyhow::Result<(ArmModel, ModelInfo)> {
@@ -60,9 +62,17 @@ pub(super) fn load(arm_xml: &str, tool_xml: Option<&str>) -> anyhow::Result<(Arm
                 "Expected a GP80 with prismatic finger_joint1 or a GR80 with revolute jaw_joint1"
             ),
         };
+        // GR80 closes at zero. Older imported models open towards positive angles.
+        let (closed, open) = if kind == ToolKind::Gr80 && joint.upper <= 0. {
+            (joint.upper, joint.lower)
+        } else {
+            (joint.lower, joint.upper)
+        };
         let info = ToolInfo {
             kind,
             joint: joint.into(),
+            closed,
+            open,
         };
         model.set_tool(Some(tool));
         Some(info)
@@ -311,6 +321,73 @@ mod tests {
     }
 
     #[test]
+    fn gripper_endpoints_follow_the_mounted_models_opening_direction() {
+        let arm = product("firefly_y6");
+        // The original positive-stroke GR80 attached jaw_link1 directly to the driver.
+        let old_positive_stroke = r#"<robot name="gr80">
+          <link name="base_link"/><link name="jaw_link1"/><link name="jaw_link2"/>
+          <link name="gear_link"/><link name="tcp"/>
+          <joint name="jaw_joint1" type="revolute">
+            <parent link="base_link"/><child link="jaw_link1"/><axis xyz="0 0 1"/>
+            <limit lower="0" upper="0.6" effort="10" velocity="3"/>
+          </joint>
+          <joint name="jaw_joint2" type="revolute">
+            <parent link="base_link"/><child link="jaw_link2"/><axis xyz="0 0 -1"/>
+            <limit lower="0" upper="0.6" effort="10" velocity="3"/><mimic joint="jaw_joint1"/>
+          </joint>
+          <joint name="gear_joint" type="revolute">
+            <parent link="base_link"/><child link="gear_link"/><axis xyz="0 0 -1"/>
+            <limit lower="0" upper="1.5708" effort="10" velocity="8"/>
+            <mimic joint="jaw_joint1" multiplier="2.6179939"/>
+          </joint>
+          <joint name="tcp_joint" type="fixed"><parent link="base_link"/><child link="tcp"/></joint>
+        </robot>"#;
+        for (xml, expected_open) in [
+            (product("gr80").as_str(), -0.266),
+            (old_positive_stroke, 0.6),
+        ] {
+            let (mut model, info) = load(&arm, Some(xml)).unwrap();
+            let tool = info.tool.unwrap();
+            assert_eq!((tool.closed, tool.open), (0., expected_open));
+            model
+                .tool_mut()
+                .unwrap()
+                .set_positions(&[tool.open])
+                .unwrap();
+        }
+        let (_, info) = load(&arm, Some(&product("gp80"))).unwrap();
+        let tool = info.tool.unwrap();
+        assert_eq!(
+            (tool.closed, tool.open),
+            (tool.joint.lower, tool.joint.upper)
+        );
+    }
+
+    #[test]
+    fn gr80_driver_scales_the_two_jaws_and_the_gear_over_the_full_stroke() {
+        let xml = product("gr80");
+        for (link, full_rotation) in [
+            ("jaw_link1", 0.6),
+            ("jaw_link2", -0.6),
+            ("gear_link", -std::f64::consts::FRAC_PI_2),
+        ] {
+            let description = Description::from_urdf(&xml, "base_link", link).unwrap();
+            let mut tool = ToolModel::new(description, Isometry3::identity(), &[0.]).unwrap();
+            let closed = tool.flange_to_tcp();
+            for (q, fraction) in [(-0.133, 0.5), (-0.266, 1.)] {
+                tool.set_positions(&[q]).unwrap();
+                let relative = closed.inverse() * tool.flange_to_tcp();
+                let expected = UnitQuaternion::from_euler_angles(0., 0., fraction * full_rotation);
+                assert!(
+                    relative.rotation.angle_to(&expected) < 1e-6,
+                    "{link} at {q}"
+                );
+                assert!(relative.translation.vector.norm() < 1e-9, "{link} at {q}");
+            }
+        }
+    }
+
+    #[test]
     fn ghost_samples_and_ik_endpoint_use_the_mounted_tcp() {
         let arm = product("firefly_y6");
         let gripper = product("gp80");
@@ -322,7 +399,7 @@ mod tests {
         let jaw = gr_info.tool.unwrap();
         assert_eq!(jaw.kind, ToolKind::Gr80);
         assert_eq!(jaw.joint.name, "jaw_joint1");
-        assert_eq!((jaw.joint.lower, jaw.joint.upper), (0., 0.6));
+        assert_eq!((jaw.joint.lower, jaw.joint.upper), (-0.266, 0.));
         let q = [0.2, -0.35, -0.12, 0.1, -0.25, 0.2];
         for m in [&mounted, &rotary] {
             let tool_delta = bare.flange_pose(&q).unwrap().inverse() * m.tcp_pose(&q).unwrap();

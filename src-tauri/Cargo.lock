@@ -1953,7 +1953,7 @@ dependencies = [
  "fastrand",
  "futures",
  "hex-arm-dynamics",
- "hex-motor",
+ "hex-motor 0.3.2",
  "nalgebra",
  "rsruckig",
  "serde",
@@ -1971,6 +1971,22 @@ checksum = "4c8a3a8b1677f5ddfac6bc1c7db8d70f5432f24d34d8c18ebf94d075dc8b5fee"
 dependencies = [
  "anyhow",
  "urdf-rs 0.9.0",
+]
+
+[[package]]
+name = "hex-motor"
+version = "0.3.2"
+dependencies = [
+ "arc-swap",
+ "async-trait",
+ "can-transport",
+ "canopen-sdo",
+ "futures",
+ "log",
+ "smallvec",
+ "thiserror 1.0.69",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]
@@ -2006,7 +2022,7 @@ dependencies = [
  "hex",
  "hex-arm",
  "hex-arm-dynamics",
- "hex-motor",
+ "hex-motor 0.3.3",
  "hexmeow-dfu-targets",
  "hexmeow-motor-iap",
  "hexmeow-stm32-can-dfu",

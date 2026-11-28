@@ -4,7 +4,7 @@ export interface Pose { xyz: number[]; rpy: number[] }
 export type ToolKind = "gp80" | "gr80";
 export type Product = "firefly_y6" | ToolKind;
 interface ModelJoint { name: string; lower: number; upper: number }
-export interface MountedTool { kind: ToolKind; joint: ModelJoint }
+export interface MountedTool { kind: ToolKind; joint: ModelJoint; closed: number; open: number }
 export interface RawModel { joints: ModelJoint[]; home: number[]; folded: number[]; tcp: Pose; tool: MountedTool | null }
 export interface MotionLimits { velocity: number; acceleration: number; jerk: number }
 export interface GoalTolerance { position_rad: number; velocity_rad_s: number }
@@ -35,7 +35,7 @@ export interface GripperMotion {
   kind: ToolKind; target: "open" | "closed" | { position: number };
   speed: number; acceleration: number; max_torque_permille: number;
 }
-export interface ToolFeedback { position: number; velocity: number | null; torque_permille: number | null; mode_display: number | null }
+export interface ToolFeedback { position: number; model_position: number; velocity: number | null; torque_permille: number | null; mode_display: number | null }
 export interface ArmFeedback {
   q: number[]; velocity: number[]; tool: ToolFeedback | null; tcp: Pose; gravity_nm: number[] | null; moving: boolean;
   at_goal: boolean;
@@ -60,6 +60,8 @@ interface Connection {
 export const rawArm = {
   session: () => invoke<Connection | null>("raw_arm_session"),
   model: (armXml: string, toolXml: string | null) => invoke<RawModel>("raw_arm_model", { armXml, toolXml }),
+  clearErrors: (iface: string, dataBitrate: number, installation: Installation) =>
+    invoke<number[]>("raw_arm_clear_errors", { iface, dataBitrate, installation }),
   connect: (iface: string, dataBitrate: number, installation: Installation, goalTolerance: GoalTolerance, gains: ArmGains,
     limits: MotionLimits, gravityScale: number[]) =>
     invoke<FactoryReading[]>("raw_arm_connect", { iface, dataBitrate, installation, goalTolerance, gains, limits, gravityScale }),

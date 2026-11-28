@@ -39,7 +39,7 @@ export function RawArmGripper({ tool, feedback, target, setTarget, settings, set
     if (!canMove || !valid) return;
     move({
       kind: tool.kind,
-      target: target === lower ? "closed" : target === upper ? "open" : { position: target * displayPerJoint * siPerDisplay },
+      target: target === tool.closed ? "closed" : target === tool.open ? "open" : { position: target * displayPerJoint * siPerDisplay },
       speed: speed * siPerDisplay,
       acceleration: acceleration * siPerDisplay,
       max_torque_permille: torque,
@@ -60,11 +60,11 @@ export function RawArmGripper({ tool, feedback, target, setTarget, settings, set
         <InputNumber value={target === null ? null : target * displayPerJoint} step={step}
           min={lower * displayPerJoint} max={upper * displayPerJoint}
           onChange={v => setTarget(v === null ? null : v / displayPerJoint)} /></label>
-      <Button size="small" onClick={() => setTarget(lower)}>{zh ? "全闭" : "Closed"}</Button>
-      <Button size="small" onClick={() => setTarget(upper)}>{zh ? "全开" : "Open"}</Button>
+      <Button size="small" onClick={() => setTarget(tool.closed)}>{zh ? "全闭" : "Closed"}</Button>
+      <Button size="small" onClick={() => setTarget(tool.open)}>{zh ? "全开" : "Open"}</Button>
     </div>
     <Slider ariaLabelForHandle={label} min={lower * displayPerJoint} max={upper * displayPerJoint} step={step}
-      value={(target ?? feedback?.position ?? lower) * displayPerJoint} onChange={v => setTarget(v / displayPerJoint)} />
+      value={(target ?? feedback?.model_position ?? tool.closed) * displayPerJoint} onChange={v => setTarget(v / displayPerJoint)} />
     <div className="raw-arm__fields">
       <label>{zh ? "速度" : "Speed"} · {unit}/s
         <InputNumber value={speed} step={step} min={0} onChange={v => setSettings({ ...settings, speed: v })} /></label>

@@ -1,6 +1,6 @@
 use super::commands::{Command, Inbox};
 use super::gripper::ToolFeedback;
-use super::model::{feedback_poses, Limits, Pose, PreviewSeed, ToolKind, AXES, Q};
+use super::model::{feedback_poses, Limits, Pose, PreviewSeed, ToolInfo, ToolKind, AXES, Q};
 use anyhow::{anyhow, ensure, Context, Result};
 use hex_arm::hardware::{
     ArmBus, AxisControl, BusConfig, CycleReport, Direction, GoalTolerance, MeowMotorLogic, Servo,
@@ -351,15 +351,14 @@ fn monitor(
         let rev = s
             .measurements
             .position
-            .context("Missing output-shaft position")?
-            .to_revolutions();
+            .context("Missing output-shaft position")?;
         Ok((rev, s.measurements))
     };
     let mut q = Vec::with_capacity(AXES);
     let mut velocity = Vec::with_capacity(AXES);
     for a in axes {
         let (rev, measurements) = read(a.node_id)?;
-        q.push(a.joint_position(rev));
+        q.push(a.joint_position(rev.to_revolutions()));
         let sign = match a.direction {
             Direction::Positive => 1.,
             Direction::Negative => -1.,
@@ -368,19 +367,13 @@ fn monitor(
     }
     let tool = if let (Some(encoder), Some(tool)) = (encoder, model.tool_mut()) {
         let (rev, measurements) = read(TOOL)?;
-        let q = encoder.units_per_rev.mul_add(rev, encoder.offset);
-        let joint = &tool.joints()[0];
-        let count = encoder.units_per_rev.abs() / (1_u32 << 24) as f64;
-        ensure!(
-            q >= joint.lower - count && q <= joint.upper + count,
-            "{} position {q:.6} is outside its URDF limits. Check the gripper encoder scale and offset.", joint.name
-        );
-        let q = q.clamp(joint.lower, joint.upper);
-        if tool.positions()[0] != q {
-            tool.set_positions(&[q])?;
+        let (position, model_position) = encoder.gripper_positions(rev, tool, TOOL)?;
+        if tool.positions()[0] != model_position {
+            tool.set_positions(&[model_position])?;
         }
         Some(ToolFeedback {
-            position: q,
+            position,
+            model_position,
             velocity: measurements
                 .velocity_rev_per_s
                 .map(|v| v * encoder.units_per_rev),
@@ -440,7 +433,7 @@ fn set_goal_tolerance(tx: &watch::Sender<Status>, tolerance: ArrivalTolerance) {
 async fn serve(
     servo: &mut Servo<'_>,
     axes: &[AxisControl],
-    tool_kind: Option<ToolKind>,
+    tool: Option<&ToolInfo>,
     mode: Mode,
     rx: &mut Inbox,
     tx: &watch::Sender<Status>,
@@ -470,7 +463,7 @@ async fn serve(
                         Ok(report) if refresh_arrival || previous_ui.elapsed() >= DISPLAY_PERIOD => {
                             if report.at_trajectory_end { limits = None; }
                             let at_goal = tx.borrow().goal_tolerance.at_goal(mode, &report);
-                            publish(tx, mode, Feedback::from_cycle(servo, tool_kind, &report, at_goal));
+                            publish(tx, mode, Feedback::from_cycle(servo, tool.map(|t| t.kind), &report, at_goal));
                             refresh_arrival = false;
                             previous_ui = Instant::now();
                         }
@@ -500,7 +493,7 @@ async fn serve(
                 let _ = reply.send(result.map_err(|e| e.to_string()));
             }
             Command::MoveGripper(motion, reply) => {
-                interrupted_by = rx.gripper(motion.execute(servo, PERIOD), reply).await;
+                interrupted_by = rx.gripper(motion.execute(servo, tool, PERIOD), reply).await;
             }
             Command::DisableGripper(reply) => {
                 interrupted_by = rx.gripper(servo.disable_gripper(PERIOD), reply).await;
@@ -580,7 +573,7 @@ pub(super) async fn run(
     mut model: ArmModel,
     mut axes: Vec<AxisControl>,
     overrides: [Option<f64>; AXES],
-    tool: Option<(ToolKind, ToolEncoder)>,
+    tool: Option<(ToolInfo, ToolEncoder)>,
     mut rx: Inbox,
     tx: watch::Sender<Status>,
     active: Arc<AtomicBool>,
@@ -589,7 +582,8 @@ pub(super) async fn run(
     timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut next = None;
     let mut mode = Mode::Monitor;
-    let encoder = tool.map(|(_, e)| e);
+    let encoder = tool.as_ref().map(|(_, e)| *e);
+    let tool = tool.as_ref().map(|(info, _)| info);
     loop {
         let cmd = match next.take() {
             Some(cmd) => cmd,
@@ -633,15 +627,7 @@ pub(super) async fn run(
                             s.gains = Some(gains);
                         });
                         let _ = reply.send(Ok(()));
-                        next = serve(
-                            &mut servo,
-                            &axes,
-                            tool.map(|(kind, _)| kind),
-                            mode,
-                            &mut rx,
-                            &tx,
-                        )
-                        .await;
+                        next = serve(&mut servo, &axes, tool, mode, &mut rx, &tx).await;
                         if next.is_none() {
                             break;
                         }
