@@ -8,10 +8,12 @@ import { fileURLToPath } from "node:url";
 import manifest from "../src/generated/urdf-assets.json" with { type: "json" };
 import {
   DEFAULT_ARM_URDF_URL,
+  readStlMesh,
   resolveUrdfAssetUrl,
   urdfRetryDelayMs,
   URDF_ASSET_PRODUCTS,
   URDF_PACKAGE_ROOTS,
+  UrdfLoadError,
 } from "../src/urdfModelLoader.ts";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -104,4 +106,64 @@ test("automatic URDF retries are bounded", () => {
   assert.equal(urdfRetryDelayMs(2), 3000);
   assert.equal(urdfRetryDelayMs(3), 10000);
   assert.equal(urdfRetryDelayMs(4), null);
+});
+
+test("all bundled STL meshes load with Tauri's text/html fallback MIME type", async () => {
+  for (const product of Object.values(manifest.products)) {
+    for (const file of product.files.filter(file => /\.stl$/i.test(file.path))) {
+      const url = `${product.packageRoot}/${file.path}`;
+      const data = await readFile(path.join(repoRoot, "public", url));
+      const geometry = await readStlMesh(new Response(new Uint8Array(data), {
+        headers: { "content-type": "text/html; charset=utf-8" },
+      }), url);
+      assert.ok(geometry.getAttribute("position").count > 0, url);
+      geometry.dispose();
+    }
+  }
+});
+
+test("HTML fallback pages are rejected from their body even with an STL MIME type", async () => {
+  for (const type of ["text/html", "application/octet-stream", "model/stl"]) {
+    await assert.rejects(readStlMesh(new Response("\ufeff  <!DOCTYPE html><html><body>app</body></html>", {
+      headers: { "content-type": type },
+    }), "/missing.stl"), error => {
+      assert.ok(error instanceof UrdfLoadError);
+      assert.equal(error.failures[0].stage, "mesh-parse");
+      assert.equal(error.failures[0].url, "/missing.stl");
+      assert.match(error.message, /HTML/);
+      return true;
+    });
+  }
+});
+
+test("ASCII STL and binary STL headers do not depend on response MIME types", async () => {
+  const ascii = "solid triangle\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid triangle";
+  const binary = new ArrayBuffer(134);
+  new Uint8Array(binary).set(new TextEncoder().encode("<!DOCTYPE html> is allowed in a binary STL's opaque header"));
+  const view = new DataView(binary);
+  view.setUint32(80, 1, true);
+  view.setFloat32(92, 1, true);
+  view.setFloat32(108, 1, true);
+  view.setFloat32(124, 1, true);
+  for (const body of [ascii, binary]) {
+    const geometry = await readStlMesh(new Response(body, { headers: { "content-type": "text/html" } }), "/triangle.stl");
+    assert.equal(geometry.getAttribute("position").count, 3);
+    geometry.dispose();
+  }
+});
+
+test("truncated or unrecognized STL bodies fail before geometry allocation", async () => {
+  for (const body of [new ArrayBuffer(20), new ArrayBuffer(100), "not a model", "solid empty\nendsolid empty"]) {
+    await assert.rejects(readStlMesh(new Response(body), "/broken.stl"), error =>
+      error instanceof UrdfLoadError && error.failures[0].stage === "mesh-parse");
+  }
+});
+
+test("STL response errors and cancellation retain their original failure stages", async () => {
+  const stream = new ReadableStream({ start(controller) { controller.error(new Error("body interrupted")); } });
+  await assert.rejects(readStlMesh(new Response(stream), "/broken.stl"), error =>
+    error instanceof UrdfLoadError && error.failures[0].stage === "mesh-fetch");
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(readStlMesh(new Response("ignored"), "/cancelled.stl", controller.signal), { name: "AbortError" });
 });

@@ -18,6 +18,11 @@ renders visuals with collision parsing disabled. Compatibility for reviewed old
 controller mesh paths is declared in `scripts/urdf-assets.config.json`; old
 binary copies must not be added back here.
 
+Tauri's embedded asset server can label STL files as `text/html`. The model
+loader checks the response bytes and STL structure instead of rejecting that
+header. Actual HTML fallback pages still produce a model-loading error.
+The frontend regression parses every bundled mesh with this desktop MIME type.
+
 The current robot protocol does not carry a description version or asset hash.
 The manifest therefore proves the GUI bundle's provenance, but it cannot yet
 prove that a live controller's inline URDF was produced from the same version.

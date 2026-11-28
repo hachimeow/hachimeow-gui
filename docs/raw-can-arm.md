@@ -130,7 +130,7 @@ J3 offset into the new model.
   brake/release supersede queued motion, and failed calibration reads are
   distinguishable from absent calibration data.
 
-Validation: 17 frontend test files, TypeScript checking, Vite build, and resource
+Validation: 110 frontend tests in 17 files, TypeScript checking, Vite build, and resource
 hash verification passed. The GUI Rust workspace passed 422 tests with 7
 existing hardware-dependent tests ignored. The arm library passed 57 tests,
 including all 3 optional product regressions and the in-memory CAN path.

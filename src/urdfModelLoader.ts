@@ -205,6 +205,44 @@ async function fetchChecked(url: string, signal: AbortSignal, stage: "urdf-fetch
   }
 }
 
+/** Tauri can label a valid STL as text/html. Identify the body before parsing. */
+export async function readStlMesh(response: Response, url: string, signal?: AbortSignal): Promise<THREE.BufferGeometry> {
+  let buffer: ArrayBuffer;
+  try {
+    buffer = await response.arrayBuffer();
+  } catch (error) {
+    if (isUrdfAbort(error)) throw error;
+    throw new UrdfLoadError([{ stage: "mesh-fetch", url, cause: error }]);
+  }
+  if (signal?.aborted) throw abortError();
+
+  const binary = buffer.byteLength >= 84
+    && 84 + new DataView(buffer).getUint32(80, true) * 50 === buffer.byteLength;
+  if (!binary) {
+    const prefix = new TextDecoder().decode(new Uint8Array(buffer, 0, Math.min(buffer.byteLength, 512))).trimStart();
+    const html = /^(?:<!doctype\s+html\b|<html(?:\s|>))/i.test(prefix);
+    if (html || !/^solid(?:\s|$)/i.test(prefix)) {
+      throw new UrdfLoadError([{
+        stage: "mesh-parse",
+        url,
+        cause: new Error(html
+          ? "服务器返回了 HTML 而不是 STL；通常表示静态资源路径不存在并被页面 fallback 接管"
+          : "无法识别 STL：二进制长度不匹配或缺少 ASCII solid 头"),
+      }]);
+    }
+  }
+  try {
+    const geometry = new STLLoader().parse(buffer);
+    if (!geometry.getAttribute("position")?.count) {
+      geometry.dispose();
+      throw new Error("STL 中没有可显示的三角面");
+    }
+    return geometry;
+  } catch (error) {
+    throw new UrdfLoadError([{ stage: "mesh-parse", url, cause: error }]);
+  }
+}
+
 type MeshRecord = {
   requestedUrl: string;
   url: string;
@@ -289,27 +327,7 @@ async function runUrdfLoad(options: BeginUrdfLoadOptions, controller: AbortContr
         throw new UrdfLoadError([{ stage: "mesh-parse", url, cause: new Error("只支持 STL visual mesh") }]);
       }
       const response = await fetchChecked(url, signal, "mesh-fetch");
-      const contentType = response.headers.get("content-type") ?? "";
-      if (/\btext\/html\b/i.test(contentType)) {
-        throw new UrdfLoadError([{
-          stage: "mesh-parse",
-          url,
-          cause: new Error("服务器返回了 HTML 而不是 STL；通常表示静态资源路径不存在并被页面 fallback 接管"),
-        }]);
-      }
-      let buffer: ArrayBuffer;
-      try {
-        buffer = await response.arrayBuffer();
-      } catch (error) {
-        if (isUrdfAbort(error)) throw error;
-        throw new UrdfLoadError([{ stage: "mesh-fetch", url, cause: error }]);
-      }
-      if (signal.aborted) throw abortError();
-      try {
-        record.geometry = new STLLoader().parse(buffer);
-      } catch (error) {
-        throw new UrdfLoadError([{ stage: "mesh-parse", url, cause: error }]);
-      }
+      record.geometry = await readStlMesh(response, url, signal);
     })();
     records.push(record);
   };

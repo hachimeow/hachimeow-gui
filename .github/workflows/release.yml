@@ -252,6 +252,7 @@ jobs:
             - Joint and TCP previews, measured-state motion, gravity-compensated hand-guiding and calibrated static-friction assistance.
             - Storage-pose parking, motor fault recovery and session disconnect.
             - Updated GR80 input coordinates: −0.266 rad fully open, 0 fully closed.
+            - Fixed bundled model previews in packaged desktop applications.
             - Includes the existing motor commissioning, CAN analysis, firmware update and IMU tools.
 
             Unsigned builds for Linux / Windows / macOS.
