@@ -1,6 +1,6 @@
 [package]
 name = "hex-motor-gui"
-version = "1.7.0"
+version = "1.8.0-rc.1"
 edition = "2021"
 description = "Desktop service GUI for HachiMeow motors, robots, and firmware."
 repository = "https://github.com/hachimeow/hachimeow-gui"

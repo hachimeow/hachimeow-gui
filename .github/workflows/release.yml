@@ -1,8 +1,8 @@
 # Cross-platform build & release for the Tauri app.
 #
 #   • push to main / PRs    → build all platforms, upload artifacts to the run
-#   • push a tag `v*`       → build all platforms, create a DRAFT GitHub Release
-#                             with every bundle attached
+#   • push a tag `v*`       → build all platforms, then publish a GitHub Release
+#                             with every bundle attached (prerelease for RC tags)
 #   • manual (Run workflow) → build all platforms, upload artifacts
 #
 # Bundles produced per platform (bundle.targets = "all" in tauri.conf.json):
@@ -224,9 +224,16 @@ jobs:
         with:
           args: ${{ matrix.args }}
           tagName: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
-          releaseName: "hexmeow-gui v${{ needs.version.outputs.app_version }}"
+          releaseName: "HachiMeow GUI v${{ needs.version.outputs.app_version }}"
           releaseDraft: true
           releaseBody: |
+            HachiMeow GUI with the Raw CAN arm workspace for Firefly Y6, GP80 and GR80.
+
+            - Joint and TCP previews, measured-state motion, gravity-compensated hand-guiding and calibrated static-friction assistance.
+            - Storage-pose parking, motor fault recovery and session disconnect.
+            - Updated GR80 input coordinates: −0.266 rad fully open, 0 fully closed.
+            - Includes the existing motor commissioning, CAN analysis, firmware update and IMU tools.
+
             Unsigned builds for Linux / Windows / macOS.
 
             - **Linux** — `.deb` (`sudo apt install ./hexmeow-gui_*.deb`) or `.AppImage` (`chmod +x` then run).
@@ -243,3 +250,30 @@ jobs:
             src-tauri/target/release/bundle/**/*
             src-tauri/target/*/release/bundle/**/*
           if-no-files-found: warn
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish the release after all platform bundles are uploaded
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const tag = context.ref.slice('refs/tags/'.length);
+            const releases = await github.paginate(github.rest.repos.listReleases, {
+              ...context.repo,
+              per_page: 100,
+            });
+            const release = releases.find(item => item.tag_name === tag);
+            if (!release || release.assets.length === 0) {
+              throw new Error(`No uploaded release assets for ${tag}`);
+            }
+            const { data: published } = await github.rest.repos.updateRelease({
+              ...context.repo,
+              release_id: release.id,
+              draft: false,
+              prerelease: tag.includes('-'),
+            });
+            core.info(`Published ${published.html_url}`);
+            await core.summary.addLink('Download HachiMeow GUI', published.html_url).write();

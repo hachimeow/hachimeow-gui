@@ -58,8 +58,8 @@ use the published `hex-motor` 0.3.3 driver. Initialization configures six arm
 joints and the optional gripper through separate shared-PDO groups. The installed
 application includes the Firefly Y6, GP80 and GR80 URDFs and visual meshes.
 Select the bare arm or mount either gripper. GP80 targets use full opening
-in millimetres. GR80 targets use the angle of one jaw in radians. The bundled
-GR80 model spans 0 to 0.6 rad and provides the nominal encoder scale of
+in millimetres. GR80 targets use the URDF input angle in radians. The bundled
+GR80 model spans −0.266 rad (fully open) to 0 (fully closed), with an encoder scale of
 2.4 rad/rev. Set the signed scale and zero offset for the installed gripper
 under installation calibration. Each new run of this tool starts with
 the built-in settings. Reconnecting within the open panel keeps the edits for that run.
