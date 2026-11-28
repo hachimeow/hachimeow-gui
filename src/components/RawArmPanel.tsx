@@ -3,11 +3,11 @@ import { Alert, App, Button, Card, Checkbox, Input, InputNumber, Segmented, Sele
 import { errMsg } from "../api";
 import { isGsUsbSpec, STANDARD_DATA_BITRATES } from "../canProfile";
 import { useI18n } from "../i18n";
-import { assembledUrdf, defaultGoalTolerance, defaultGravityScale, defaultRawArmPreferences, importProductUrdf, rawArm, type ArmFeedback, type ArmStatus, type ArmTarget, type FactoryReading, type GoalTolerance, type Pose, type Product, type RawModel, type ToolKind } from "../rawArm";
+import { assembledUrdf, defaultGoalTolerance, defaultGravityScale, defaultRawArmPreferences, gripperProfile, importProductUrdf, rawArm, type ArmFeedback, type ArmStatus, type ArmTarget, type FactoryReading, type GoalTolerance, type GripperSettings, type Pose, type Product, type RawModel, type ToolKind } from "../rawArm";
 import { useRawArmPreview } from "../useRawArmPreview";
 import { URDF_ASSET_PRODUCTS } from "../urdfModelLoader";
 import { RawArmPreview } from "./RawArmPreview";
-import { RawArmGripper, type GripperSettings } from "./RawArmGripper";
+import { RawArmGripper } from "./RawArmGripper";
 import { RawArmSettings, replaceAt } from "./RawArmSettings";
 import "./RawArmPanel.css";
 
@@ -269,6 +269,20 @@ export function RawArmPanel() {
   const locked = busy || connected || !initializedView;
   const actual = feedback?.tcp;
   const tool = model?.info.tool;
+  const parkGripper = tool ? gripperProfile(tool.kind, gripperSettings[tool.kind]) : null;
+  const canStartMotion = !busy && connected && modelReady && !!measuredTarget && blockedAxes.length === 0
+    && (mode === "hold" || mode === "monitor");
+  const canPark = canStartMotion && !!model && (!tool || (!!feedback?.tool && !!parkGripper));
+
+  async function park() {
+    if (!canPark) return;
+    setEntry("joints");
+    setQ([0, -1.57, 1.57, 0, 0, 0]);
+    if (tool) setToolTarget(0);
+    try { await rawArm.park(prefs.gains, prefs.limits, parkGripper); }
+    finally { setRevision(n => n + 1); }
+  }
+
   const activeSources = [sources.firefly_y6?.name, assembly === "bare" ? null : sources[assembly]?.name].filter(Boolean);
   const modeText = !connected ? (zh ? "离线预览" : "Offline preview") : {
     monitor: zh ? "已初始化 · 监视" : "Initialized · monitor",
@@ -346,8 +360,13 @@ export function RawArmPanel() {
           <Button disabled={!model || busy || !available} onClick={() => {
             if (measuredTarget) seed(measuredTarget.q, measuredTarget.tcp); else if (model) seed(model.info.home, model.info.tcp);
           }}>{connected ? (zh ? "取实测位姿" : "Use measured pose") : (zh ? "取参考位姿" : "Use reference pose")}</Button>
-          <Button type="primary" disabled={busy || !connected || !feedback || !executablePreview || !modelReady || blockedAxes.length > 0 || (mode !== "hold" && mode !== "monitor")}
+          <Button type="primary" disabled={!canStartMotion || !executablePreview}
             onClick={() => { if (executablePreview) void action(() => rawArm.execute(executablePreview.id, prefs.gains), "enable"); }}>{zh ? "从当前位置移至目标" : "Move to target from current pose"}</Button>
+          <Button disabled={!canPark} onClick={() => void action(park, "enable")}
+            title={zh ? "立即移至 J2 = -1.57 rad、J3 = 1.57 rad，其余轴和夹爪回到 0，到位后保持。" :
+              "Move immediately to J2 = -1.57 rad and J3 = 1.57 rad, with all other joints and the gripper at zero. Hold at the target."}>
+            {zh ? "回到默认摆放" : "Return to storage pose"}
+          </Button>
           <Button disabled={!connected || priority !== null || mode !== "hold"} onClick={() => void priorityAction("brake")}>
             {zh ? "减速并保持" : "Brake and hold"}
           </Button>
@@ -360,8 +379,8 @@ export function RawArmPanel() {
           <Button danger disabled={!connected || priority === "release" || (mode === "monitor" && operation !== "enable")}
             onClick={() => void priorityAction("release")}>{model?.info.tool ? (zh ? "机械臂与夹爪失能" : "Release arm and gripper") : (zh ? "手动失能" : "Release drives")}</Button>
         </Space>
-        <p className="raw-arm__detail">{zh ? "位置控制持续施加重力前馈。拖动模式将位置刚度置零，保留重力前馈和可调阻尼。" :
-          "Position control continuously applies gravity feedforward. Hand-guiding uses zero position stiffness, gravity feedforward and adjustable damping."}</p>
+        <p className="raw-arm__detail">{zh ? "位置控制持续施加重力前馈。拖动模式使用零位置刚度和可调阻尼。有静摩擦标定的关节检测到编码器微动后，沿拖动方向提供起动助力。" :
+          "Position control applies gravity feedforward. Hand-guiding uses gravity feedforward, zero stiffness and adjustable damping. Joints with factory friction calibration assist breakaway once the encoder detects motion."}</p>
         {tool && <RawArmGripper key={tool.kind} tool={tool}
           feedback={feedback?.tool ?? null} target={toolTarget} setTarget={setToolTarget}
           settings={gripperSettings[tool.kind]} setSettings={value => setGripperSettings(s => ({ ...s, [tool.kind]: value }))}

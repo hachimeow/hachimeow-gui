@@ -136,6 +136,11 @@ function panel(t: TestContext, lang = "en") {
     button: (label: string) => node.root.findAllByType("Button").find((item: any) =>
       item.props.children === label || item.props["aria-label"] === label),
     input: (label: string) => node.root.findAllByType("InputNumber").find((item: any) => item.props["aria-label"] === label),
+    get entry() { return node.root.findByType("Segmented").props; },
+    get jointTargets() {
+      return node.root.findAllByType("InputNumber").filter((input: any) => input.props.id?.startsWith("raw-joint-"))
+        .map((input: any) => input.props.value);
+    },
     get settings() { return node.root.findByType(settings.RawArmSettings).props; },
     get gripper() { return node.root.findByType(gripper.RawArmGripper).props; },
     get gripperSlider() { return node.root.findByType(gripper.RawArmGripper).findByType("Slider").props; },
@@ -146,6 +151,90 @@ function panel(t: TestContext, lang = "en") {
     get alerts() { return node.root.findAllByType("Alert").map((item: any) => item.props.message); },
   };
 }
+
+for (const { tool, entry, mode } of [
+  { tool: "gp80", entry: "joints", mode: "hold" },
+  { tool: "gr80", entry: "tcp", mode: "monitor" },
+  { tool: "bare", entry: "tcp", mode: "hold" },
+]) {
+  test(`parking the ${tool} assembly from ${entry} displays its exact FK targets and submits one move`, async t => {
+    const label = tool === "bare" ? "回到默认摆放" : "Return to storage pose";
+    const p = panel(t, tool === "bare" ? "zh" : "en");
+    const mounted = tool === "bare" ? null : tool === "gr80" ? p.gr80 : p.session.model.tool;
+    p.session.model.folded[2] = 3.14;
+    p.session.gains.damping = 0.05;
+    p.session.limits.jerk = 3;
+    p.ipc.raw_arm_session = () => ({ ...p.session, model: { ...p.session.model, tool: mounted } });
+    p.status.mode = mode;
+    p.status.feedback.q = Array(6).fill(0.2);
+    p.status.feedback.preview_seed.q = p.status.feedback.q;
+    p.ipc.raw_arm_status = () => ({ ...p.status, feedback: { ...p.status.feedback, tool: mounted ? p.status.feedback.tool : null } });
+    const pending = deferred<void>();
+    p.ipc.raw_arm_park = () => pending.promise;
+    await p.open();
+    act(() => {
+      p.viewer.onModelReady(true);
+      p.entry.onChange(entry);
+      if (mounted) {
+        p.gripper.setTarget(mounted.open);
+        p.gripper.setSettings({ speed: null, acceleration: 3, torque: 140 });
+      }
+    });
+    if (mounted) {
+      assert.equal(p.button(label).props.disabled, true);
+      act(() => p.gripper.setSettings({ speed: 2, acceleration: 3, torque: 140 }));
+    }
+    const park = p.button(label);
+    assert.equal(park.props.disabled, false);
+    act(() => { park.props.onClick(); park.props.onClick(); });
+    assert.equal(p.button(label).props.disabled, true);
+    await act(async () => { pending.resolve(); });
+    assert.equal(p.entry.value, "joints");
+    assert.deepEqual(p.jointTargets, [0, -1.57, 1.57, 0, 0, 0]);
+    if (mounted) assert.equal(p.gripperTargetInput.value, 0);
+    const expectedGripper = mounted && {
+      kind: tool, speed: tool === "gp80" ? 0.002 : 2, acceleration: tool === "gp80" ? 0.003 : 3, max_torque_permille: 140,
+    };
+    assert.deepEqual(p.calls.filter(c => c.command === "raw_arm_park"), [{
+      command: "raw_arm_park", args: { gains: p.session.gains, limits: p.session.limits, gripper: expectedGripper },
+    }]);
+    assert.deepEqual(p.alerts, []);
+  });
+}
+
+test("parking is unavailable offline, in hand-guiding or recovery, or without measured gripper feedback", async t => {
+  const p = panel(t);
+  const park = () => p.button("Return to storage pose");
+  await p.open();
+  act(() => p.viewer.onModelReady(true));
+  assert.equal(park().props.disabled, true);
+  p.ipc.raw_arm_session = () => p.session;
+  for (const mode of ["float", "recovery", "monitor"]) {
+    p.status.mode = mode;
+    if (mode === "monitor") p.ipc.raw_arm_status = () => ({ ...p.status, feedback: { ...p.status.feedback, tool: null } });
+    await p.open();
+    act(() => p.viewer.onModelReady(true));
+    assert.equal(park().props.disabled, true, mode);
+  }
+});
+
+test("release can interrupt a park initiated from monitor mode", async t => {
+  const p = panel(t);
+  const parking = deferred<void>();
+  p.ipc.raw_arm_session = () => p.session;
+  p.ipc.raw_arm_park = () => parking.promise;
+  p.ipc.raw_arm_release = () => undefined;
+  await p.open();
+  act(() => p.viewer.onModelReady(true));
+  await act(async () => { p.button("Return to storage pose").props.onClick(); });
+  const release = p.button("Release arm and gripper");
+  assert.equal(release.props.disabled, false);
+  await act(async () => { release.props.onClick(); });
+  await act(async () => { parking.reject(new Error("park interrupted")); });
+  assert.deepEqual(p.calls.map(c => c.command).filter(c => !["raw_arm_status", "raw_arm_session"].includes(c)),
+    ["raw_arm_park", "raw_arm_release"]);
+  assert.deepEqual(p.alerts, []);
+});
 
 for (const { name, kind, open, displayPerJoint, commandPerJoint } of [
   { name: "GR80", kind: "gr80", open: -0.266, displayPerJoint: 1, commandPerJoint: 1 },

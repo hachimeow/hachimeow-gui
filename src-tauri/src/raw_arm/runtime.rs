@@ -7,10 +7,9 @@ use hex_arm::hardware::{
     ToolEncoder,
 };
 use hex_arm::{ArmModel, JointState};
+use hex_motor::meow_motor::MeowFactoryCalibration;
 use serde::{Deserialize, Serialize};
 use std::f64::consts::TAU;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use tokio::time::{interval, MissedTickBehavior};
@@ -57,24 +56,28 @@ impl Installation {
         );
         let mut config = BusConfig::firefly_y6(kind.map(|_| TOOL));
         if let (Some(kind), Some(tool)) = (kind, &mut config.tool) {
-            let (units_per_rev, offset) = match kind {
-                ToolKind::Gp80 => (self.finger_m_per_rev, self.finger_offset_m),
-                ToolKind::Gr80 => (self.jaw_rad_per_rev, self.jaw_offset_rad),
-            };
-            ensure!(
-                units_per_rev.is_finite() && units_per_rev != 0. && offset.is_finite(),
-                "Invalid {kind:?} encoder scale or offset"
-            );
-            tool.encoder = Some(ToolEncoder {
-                joint_index: 0,
-                units_per_rev,
-                offset,
-            });
+            tool.encoder = Some(self.tool_encoder(kind)?);
         }
         Ok(config)
     }
 
-    pub(super) async fn axes(
+    pub(super) fn tool_encoder(&self, kind: ToolKind) -> Result<ToolEncoder> {
+        let (units_per_rev, offset) = match kind {
+            ToolKind::Gp80 => (self.finger_m_per_rev, self.finger_offset_m),
+            ToolKind::Gr80 => (self.jaw_rad_per_rev, self.jaw_offset_rad),
+        };
+        ensure!(
+            units_per_rev.is_finite() && units_per_rev != 0. && offset.is_finite(),
+            "Invalid {kind:?} encoder scale or offset"
+        );
+        Ok(ToolEncoder {
+            joint_index: 0,
+            units_per_rev,
+            offset,
+        })
+    }
+
+    pub(super) fn axes(
         &self,
         bus: &ArmBus,
         model: &ArmModel,
@@ -83,7 +86,8 @@ impl Installation {
         let mut factors = Vec::with_capacity(AXES);
         for (i, joint) in model.joints().iter().enumerate() {
             let node_id = (i + 1) as u8;
-            let factory = FactoryReading::read(bus, node_id, None).await;
+            let factory =
+                FactoryReading::from_calibration(bus.cached_factory_calibration(node_id), None);
             axes.push(AxisControl {
                 joint: joint.name.clone(),
                 node_id,
@@ -132,8 +136,11 @@ impl FactoryReading {
         })
     }
 
-    async fn read(bus: &ArmBus, node: u8, last_valid: Option<f64>) -> Self {
-        match bus.factory_calibration(node).await {
+    fn from_calibration(
+        result: hex_arm::Result<&MeowFactoryCalibration>,
+        last_valid: Option<f64>,
+    ) -> Self {
+        match result {
             Ok(calibration) => match calibration.valid() {
                 Some(v) => Self::Valid {
                     factor: v.torque.factor,
@@ -531,11 +538,6 @@ async fn serve(
                 rx.invalidate_motion();
                 let _ = reply.send(res.map_err(|e| e.to_string()));
             }
-            Command::Close(reply) => {
-                let _ = reply.send(Err(
-                    "Support the arm and release the drives before disconnecting".into(),
-                ));
-            }
             Command::Offsets(_, reply) => {
                 let _ = reply.send(Err("Change offsets in monitor mode".into()));
             }
@@ -576,7 +578,6 @@ pub(super) async fn run(
     tool: Option<(ToolInfo, ToolEncoder)>,
     mut rx: Inbox,
     tx: watch::Sender<Status>,
-    active: Arc<AtomicBool>,
 ) {
     let mut timer = interval(DISPLAY_PERIOD);
     timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -591,7 +592,6 @@ pub(super) async fn run(
                 _ = timer.tick() => {
                     if mode == Mode::Recovery && axes.iter().map(|a| a.node_id).chain(tool.map(|_| TOOL)).all(|id| bus.node_status(id)
                         .is_ok_and(|s| s.connection.online && s.lifecycle.is_ready() && s.logic == Some(MeowMotorLogic::Disabled))) {
-                        active.store(false, Ordering::Release);
                         mode = Mode::Monitor;
                     }
                     publish(&tx, mode, monitor(&bus, &mut model, &axes, encoder));
@@ -609,11 +609,17 @@ pub(super) async fn run(
                         continue;
                     }
                 };
-                active.store(true, Ordering::Release);
                 let scale = tx.borrow().gravity_scale;
-                let enabled = bus
-                    .enable_hold_with_gravity_scale(model.clone(), tuned, &scale.0)
-                    .await;
+                let enabled = match control {
+                    Control::Hold => {
+                        bus.enable_hold_with_gravity_scale(model.clone(), tuned, &scale.0)
+                            .await
+                    }
+                    Control::Float => {
+                        bus.enable_hand_guiding_with_gravity_scale(model.clone(), tuned, &scale.0)
+                            .await
+                    }
+                };
                 match enabled {
                     Ok(mut servo) => {
                         mode = match control {
@@ -657,7 +663,6 @@ pub(super) async fn run(
                 };
                 let res = arm_release.and(tool_release).map_err(|e| e.to_string());
                 if res.is_ok() {
-                    active.store(false, Ordering::Release);
                     mode = Mode::Monitor;
                 } else {
                     mode = Mode::Recovery;
@@ -692,18 +697,15 @@ pub(super) async fn run(
                 }
                 let i = usize::from(node - 1);
                 let previous = tx.borrow().factory[i].last_valid();
-                let reading = FactoryReading::read(&bus, node, previous).await;
+                let calibration = bus.refresh_factory_calibration(node).await;
+                let reading = FactoryReading::from_calibration(calibration, previous);
                 axes[i].raw_nm_per_nm = reading.effective(overrides[i]).unwrap_or_default();
                 tx.send_modify(|s| s.factory[i] = reading.clone());
                 let _ = reply.send(Ok(reading));
             }
-            Command::Close(reply) if !active.load(Ordering::Acquire) => {
-                let _ = reply.send(Ok(()));
-                break;
-            }
-            Command::Close(reply) => {
-                let _ = reply.send(Err("Release the drives before disconnecting".into()));
-            }
+            // Dropping the bus stops the host heartbeat. The drives apply their
+            // configured heartbeat timeout response even if CAN is already unplugged.
+            Command::Close => break,
             Command::Move(_, _, reply) | Command::Stop(_, reply) => {
                 let _ = reply.send(Err("Select position control first".into()));
             }

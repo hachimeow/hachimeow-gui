@@ -10,9 +10,10 @@ use crate::{
     backend,
     can_lease::{CanOwner, CanTransportGate},
 };
+use anyhow::Context;
 use can_transport::CanBus;
 use commands::{Command, Sender};
-use gripper::GripperMotion;
+use gripper::{GripperMotion, GripperProfile};
 use hex_arm::{
     hardware::{ArmBus, BusConfig},
     ArmModel, JointState,
@@ -22,10 +23,7 @@ use runtime::{
     ArrivalTolerance, Control, FactoryReading, Gains, GravityScale, Installation, Status,
 };
 use serde::Serialize;
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
-};
+use std::{future::Future, sync::Arc};
 use tauri::State;
 use tokio::sync::{watch, Mutex};
 
@@ -34,6 +32,34 @@ struct Session {
     status: watch::Receiver<Status>,
     task: tokio::task::JoinHandle<()>,
     connection: Connection,
+}
+
+impl Session {
+    fn parking_gripper(
+        &self,
+        profile: Option<GripperProfile>,
+        model: &ArmModel,
+        feedback: &runtime::Feedback,
+    ) -> anyhow::Result<Option<GripperMotion>> {
+        let mounted = self.connection.model.tool.as_ref().map(|tool| tool.kind);
+        anyhow::ensure!(
+            profile.as_ref().map(|profile| profile.kind) == mounted,
+            "Parking requires settings for the mounted gripper"
+        );
+        let Some(profile) = profile else {
+            return Ok(None);
+        };
+        let measured = feedback
+            .tool
+            .as_ref()
+            .context("Waiting for live gripper feedback")?;
+        let joint = model
+            .tool()
+            .and_then(|tool| tool.joints().first())
+            .context("Missing gripper model joint")?;
+        let encoder = self.connection.installation.tool_encoder(profile.kind)?;
+        Ok(Some(profile.park(measured, joint, encoder)?))
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -84,18 +110,12 @@ impl Workspace {
 #[derive(Default)]
 pub(crate) struct RawArm {
     inner: Mutex<Workspace>,
-    active: Arc<AtomicBool>,
 }
 
 impl RawArm {
-    pub(crate) fn driving(&self) -> bool {
-        self.active.load(Ordering::Acquire)
-    }
-
-    /// A queued enable can precede `active`; require disconnection before closing.
-    /// A busy workspace also covers CAN initialization before a session is installed.
+    /// Require disconnection before closing, including while initializing the bus.
     pub(crate) fn blocks_window_close(&self) -> bool {
-        self.driving() || self.inner.try_lock().map_or(true, |w| w.session.is_some())
+        self.inner.try_lock().map_or(true, |w| w.session.is_some())
     }
 
     async fn change_motion(
@@ -110,11 +130,75 @@ impl RawArm {
             (tx, reply)
         };
         let result = reply.await;
+        self.invalidate_after_motion(&tx).await;
+        result
+    }
+
+    async fn invalidate_after_motion(&self, tx: &Sender) {
         // A concurrent planner may have used the feedback from before this command.
         let mut w = self.inner.lock().await;
-        if w.session.as_ref().is_some_and(|s| s.tx.same_session(&tx)) {
+        if w.session.as_ref().is_some_and(|s| s.tx.same_session(tx)) {
             w.invalidate();
         }
+    }
+
+    async fn park(
+        &self,
+        limits: Limits,
+        gains: Gains,
+        gripper: Option<GripperProfile>,
+    ) -> Result<(), String> {
+        let (tx, epoch, activate, model, start, gripper) = {
+            let mut w = self.inner.lock().await;
+            let session = w.session()?;
+            let tx = session.tx.clone();
+            let epoch = tx.epoch();
+            let status = session.status.borrow();
+            if !matches!(status.mode, runtime::Mode::Monitor | runtime::Mode::Hold) {
+                return Err("Select monitor or position control before parking".into());
+            }
+            let feedback = status
+                .feedback
+                .as_ref()
+                .ok_or("Waiting for live joint feedback")?;
+            let start = feedback.start()?;
+            let model = w.model.as_ref().ok_or("Open the arm URDF first")?.0.clone();
+            let gripper = session
+                .parking_gripper(gripper, &model, feedback)
+                .map_err(|e| e.to_string())?;
+            let activate = (status.mode == runtime::Mode::Monitor).then_some(gains);
+            drop(status);
+            w.invalidate();
+            (tx, epoch, activate, model, start, gripper)
+        };
+        // Preflight the exact target before enabling a drive. The servo plans
+        // again from current feedback when it accepts the trajectory.
+        tokio::task::spawn_blocking(move || {
+            model::check_parking_trajectory(&model, &start, limits)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+        let result = async {
+            move_to(
+                tx.clone(),
+                epoch,
+                activate,
+                model::PARK_POSITION.to_vec(),
+                limits,
+            )
+            .await?;
+            if let Some(gripper) = gripper {
+                tx.request_at(epoch, |r| Command::MoveGripper(gripper, r))
+                    .await
+                    .map_err(|e| {
+                        format!("Arm parking trajectory accepted. Check gripper state: {e}")
+                    })?;
+            }
+            Ok(())
+        }
+        .await;
+        self.invalidate_after_motion(&tx).await;
         result
     }
 }
@@ -246,7 +330,7 @@ pub(crate) async fn raw_arm_connect(
         .zip(config.tool.and_then(|t| t.encoder));
     let bus = open_arm_bus(&gate, &iface, data_bitrate).await?;
     let arm = initialize_arm(bus, config, &torque_limits).await?;
-    let (axes, factory) = installation.axes(&arm, &model).await;
+    let (axes, factory) = installation.axes(&arm, &model);
     let (tx, rx) = commands::channel();
     let goal_tolerance = goal_tolerance.unwrap_or_default();
     let gravity_scale = gravity_scale.unwrap_or_default();
@@ -266,7 +350,6 @@ pub(crate) async fn raw_arm_connect(
         tool,
         rx,
         publisher,
-        state.active.clone(),
     ));
     let connection = Connection {
         iface,
@@ -406,7 +489,7 @@ pub(crate) async fn raw_arm_execute(
     id: u64,
     gains: Gains,
 ) -> Result<(), String> {
-    let (tx, epoch, goal, limits, activate) = {
+    let motion = {
         let w = state.inner.lock().await;
         let (goal, limits) = w
             .preview
@@ -415,20 +498,39 @@ pub(crate) async fn raw_arm_execute(
             .ok_or("Preview the current target first")?;
         let session = w.session()?;
         let epoch = session.tx.epoch();
-        let activate = (session.status.borrow().mode == runtime::Mode::Monitor).then(|| {
-            session
-                .tx
-                .request_at(epoch, move |r| Command::Activate(Control::Hold, gains, r))
-        });
-        (session.tx.clone(), epoch, goal.clone(), *limits, activate)
+        let activate = (session.status.borrow().mode == runtime::Mode::Monitor).then_some(gains);
+        move_to(session.tx.clone(), epoch, activate, goal.clone(), *limits)
     };
-    if let Some(reply) = activate {
-        reply.await?;
+    motion.await
+}
+
+fn move_to(
+    tx: Sender,
+    epoch: u64,
+    activate: Option<Gains>,
+    goal: Vec<f64>,
+    limits: Limits,
+) -> impl Future<Output = Result<(), String>> {
+    let activate = activate
+        .map(|gains| tx.request_at(epoch, move |r| Command::Activate(Control::Hold, gains, r)));
+    async move {
+        if let Some(reply) = activate {
+            reply.await?;
+        }
+        // Replan to the chosen endpoint from the newest measured state.
+        tx.request_at(epoch, move |r| Command::Move(goal, limits, r))
+            .await
     }
-    // Keep precisely the IK branch shown in the viewer. The drive replans to
-    // that endpoint from the newest measured position/velocity at execution.
-    tx.request_at(epoch, move |r| Command::Move(goal, limits, r))
-        .await
+}
+
+#[tauri::command]
+pub(crate) async fn raw_arm_park(
+    state: State<'_, RawArm>,
+    limits: Limits,
+    gains: Gains,
+    gripper: Option<GripperProfile>,
+) -> Result<(), String> {
+    state.park(limits, gains, gripper).await
 }
 
 #[tauri::command]
@@ -491,21 +593,13 @@ pub(crate) async fn raw_arm_release(state: State<'_, RawArm>) -> Result<(), Stri
 
 #[tauri::command]
 pub(crate) async fn raw_arm_disconnect(state: State<'_, RawArm>) -> Result<(), String> {
-    let (tx, reply) = {
-        let w = state.inner.lock().await;
-        let Some(session) = w.session.as_ref() else {
-            return Ok(());
-        };
-        if state.driving() {
-            return Err("Support the arm and release the drives before disconnecting".into());
-        }
-        (session.tx.clone(), session.tx.request(Command::Close))
-    };
-    reply.await?;
     let mut w = state.inner.lock().await;
-    if let Some(session) = w.session.take_if(|s| s.tx.same_session(&tx)) {
-        let _ = session.task.await;
+    if let Some(session) = w.session.as_mut() {
+        session.tx.close();
+        let result = (&mut session.task).await;
+        w.session = None;
         w.invalidate();
+        result.map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -540,11 +634,8 @@ mod tests {
         let arm = RawArm::default();
         assert!(!arm.blocks_window_close());
         let initializing = arm.inner.lock().await;
-        assert!(!arm.driving());
         assert!(arm.blocks_window_close());
         drop(initializing);
         assert!(!arm.blocks_window_close());
-        arm.active.store(true, Ordering::Release);
-        assert!(arm.blocks_window_close());
     }
 }

@@ -4,7 +4,10 @@ use crate::raw_arm::{clear_errors::clear_errors, commands, initialize_arm, model
 use async_trait::async_trait;
 use can_transport::{CanBus, CanCapabilities, CanFilter, CanFrame, CanIoError, CanRx};
 use hex_motor::meow_motor::{SignedQ8_24, PRODUCT_CODE_4310, VENDOR_ID};
-use std::{collections::HashMap, sync::Mutex};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 use tokio::sync::{mpsc, oneshot};
 
 const NODES: [u8; 7] = [1, 2, 3, 4, 5, 6, TOOL];
@@ -27,7 +30,9 @@ const CLEAR_COMMAND: Request = Request::Sdo([0x2f, 0x01, 0x44, 0, 0xff, 0, 0, 0]
 struct Drives {
     nmt: [u8; 16],
     mode: [u8; 16],
+    host_heartbeats: usize,
     tool_position: i32,
+    j1_position: i32,
     detail: [u16; 16],
     persistent_detail: Option<u8>,
     relatch_after_readback: Option<u8>,
@@ -188,6 +193,8 @@ impl Network {
                     let mut position = [0; 8];
                     if node == TOOL {
                         position[..4].copy_from_slice(&drives.tool_position.to_le_bytes());
+                    } else if node == 1 {
+                        position[..4].copy_from_slice(&drives.j1_position.to_le_bytes());
                     }
                     position[4..6].copy_from_slice(&stamp.to_le_bytes());
                     self.emit(CanFrame::new_fd(0x180 + id, &position, true).unwrap());
@@ -259,7 +266,7 @@ impl CanBus for Network {
                     self.emit(reply);
                 }
             }
-            0x70a => {}
+            0x70a => drives.host_heartbeats += 1,
             id => panic!("unexpected CAN ID {id:#x}"),
         }
         Ok(())
@@ -310,7 +317,7 @@ async fn gr80_feedback_and_commands_follow_negative_motor_turns_when_opening() {
     )
     .unwrap();
     arm.initialize().await.unwrap();
-    let (axes, _) = installation.axes(&arm, &model).await;
+    let (axes, _) = installation.axes(&arm, &model);
     let mut servo = arm.enable_hold(model, axes).await.unwrap();
     let measured = ToolFeedback::read(&servo, ToolKind::Gr80).unwrap().position;
     let encoder_count = rad_per_rev / f64::from(1 << SignedQ8_24::FRACTIONAL_BITS);
@@ -381,7 +388,7 @@ async fn gr80_float_accepts_feedback_at_both_tolerance_limits() {
         let encoder = config.tool.unwrap().encoder;
         let mut bus = ArmBus::new(can.clone(), config).unwrap();
         bus.initialize().await.unwrap();
-        let (axes, _) = installation.axes(&bus, &model).await;
+        let (axes, _) = installation.axes(&bus, &model);
         let feedback = monitor(&bus, &mut model, &axes, encoder)
             .unwrap()
             .tool
@@ -403,7 +410,11 @@ async fn gr80_float_accepts_feedback_at_both_tolerance_limits() {
             damping: 0.1,
         };
         let mut servo = bus
-            .enable_hold(model, gains.apply(&axes, Control::Float).unwrap())
+            .enable_hand_guiding_with_gravity_scale(
+                model,
+                gains.apply(&axes, Control::Float).unwrap(),
+                &[1.; AXES],
+            )
             .await
             .unwrap();
         servo.tick().await.unwrap();
@@ -648,17 +659,14 @@ async fn clear_rejects_active_drives_and_unconfirmed_detail() {
     feedback.abort();
 }
 
-#[tokio::test]
-async fn reread_one_axis_then_brake_and_release_during_delayed_gripper_readback() {
-    let can = Arc::new(Network::default());
-    {
-        let mut drives = can.drives.lock().unwrap();
-        drives.nmt.fill(127);
-        drives.fail_next_j3_read = true;
-        drives.mode[usize::from(CAL_AXIS)] = 0xa1;
-        drives.detail[usize::from(TOOL)] = 0x80;
-    }
-    let feedback_task = tokio::spawn(can.clone().feedback());
+async fn start_gp80_session(
+    can: &Arc<Network>,
+) -> (
+    Installation,
+    commands::Sender,
+    watch::Receiver<Status>,
+    tokio::task::JoinHandle<()>,
+) {
     let (model, info) = model::load(&product("firefly_y6"), Some(&product("gp80"))).unwrap();
     let installation = Installation {
         direction: [1; AXES],
@@ -680,16 +688,9 @@ async fn reread_one_axis_then_brake_and_release_during_delayed_gripper_readback(
         }
         drives.assert_initialized(TOOL, 0x11, 0);
     }
-    let (axes, factory) = installation.axes(&arm, &model).await;
-    assert!(matches!(
-        factory[2],
-        FactoryReading::Error {
-            last_valid: None,
-            ..
-        }
-    ));
+    let (axes, factory) = installation.axes(&arm, &model);
     let (tx, rx) = commands::channel();
-    let (publisher, mut status) = watch::channel(Status::new(
+    let (publisher, status) = watch::channel(Status::new(
         Default::default(),
         Default::default(),
         installation.offset,
@@ -697,7 +698,6 @@ async fn reread_one_axis_then_brake_and_release_during_delayed_gripper_readback(
         None,
         None,
     ));
-    let active = Arc::new(AtomicBool::new(false));
     let task = tokio::spawn(run(
         arm,
         model,
@@ -706,8 +706,278 @@ async fn reread_one_axis_then_brake_and_release_during_delayed_gripper_readback(
         Some(tool),
         rx,
         publisher,
-        active.clone(),
     ));
+    (installation, tx, status, task)
+}
+
+#[tokio::test]
+async fn park_from_monitor_commands_zero_gripper_and_holds_the_storage_pose() {
+    use crate::raw_arm::{Connection, RawArm, Session, Workspace};
+
+    let can = Arc::new(Network::default());
+    {
+        let mut drives = can.drives.lock().unwrap();
+        drives.nmt.fill(127);
+        drives.j1_position = SignedQ8_24::from_revolutions(0.005).unwrap().raw();
+        drives.tool_position = SignedQ8_24::from_revolutions(0.25).unwrap().raw();
+    }
+    let feedback = tokio::spawn(can.clone().feedback());
+    let (installation, tx, mut status, task) = start_gp80_session(&can).await;
+    let arm_xml = product("firefly_y6");
+    let tool_xml = product("gp80");
+    let (model, info) = model::load(&arm_xml, Some(&tool_xml)).unwrap();
+    let connection = Connection {
+        iface: "mock".into(),
+        data_bitrate: 5_000_000,
+        installation,
+        goal_tolerance: Default::default(),
+        gravity_scale: Default::default(),
+        factory: status.borrow().factory.clone(),
+        gains: None,
+        limits: None,
+        arm_xml,
+        tool_xml: Some(tool_xml),
+        model: info.clone(),
+    };
+    let state = RawArm {
+        inner: tokio::sync::Mutex::new(Workspace {
+            model: Some((model, info)),
+            session: Some(Session {
+                tx,
+                status: status.clone(),
+                task,
+                connection,
+            }),
+            ..Default::default()
+        }),
+    };
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        status.wait_for(|s| s.feedback.is_some()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let limits = serde_json::from_str(r#"{"velocity":0.5,"acceleration":1,"jerk":4}"#).unwrap();
+    let gains = Gains {
+        kp: [1.; AXES],
+        kd: [0.; AXES],
+        damping: 0.1,
+    };
+    let profile = |speed: f64| {
+        Some(
+            serde_json::from_value(serde_json::json!({
+                "kind": "gp80", "speed": speed, "acceleration": 0.02, "max_torque_permille": 120
+            }))
+            .unwrap(),
+        )
+    };
+
+    assert!(state.park(limits, gains, profile(0.)).await.is_err());
+    assert_eq!(status.borrow().mode, Mode::Monitor);
+    {
+        let drives = can.drives.lock().unwrap();
+        assert_eq!(drives.mode, [0; 16]);
+        assert!(!drives.dictionary.contains_key(&(TOOL, 0x457a, 0)));
+    }
+    state.park(limits, gains, profile(0.01)).await.unwrap();
+    {
+        let mut drives = can.drives.lock().unwrap();
+        assert_eq!(drives.dictionary[&(TOOL, 0x457a, 0)], 0i32.to_le_bytes());
+        // Report arrival only after the arm and gripper have received their targets.
+        drives.j1_position = 0;
+        drives.tool_position = 0;
+    }
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        status.wait_for(|s| {
+            s.mode == Mode::Hold
+                && s.feedback.as_ref().is_some_and(|f| {
+                    f.at_goal
+                        && f.q == [0., -1.57, 1.57, 0., 0., 0.]
+                        && f.tool.as_ref().is_some_and(|t| t.position == 0.)
+                })
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(can.drives.lock().unwrap().mode[1..=6], [4; AXES]);
+
+    // An arm already at the storage pose must still receive the gripper command.
+    // Simulate a mismatched target readback after the trajectory was accepted.
+    let (seen, readback) = oneshot::channel();
+    can.drives.lock().unwrap().delay_target = Some(seen);
+    let (result, ()) = tokio::join!(state.park(limits, gains, profile(0.01)), async {
+        let frame = tokio::time::timeout(Duration::from_secs(2), readback)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut data = frame.data().to_vec();
+        data[4] = 1;
+        can.emit(CanFrame::new_data(0x580 + u16::from(TOOL), &data).unwrap());
+    });
+    let error = result.unwrap_err();
+    assert!(
+        error.contains("trajectory accepted") && error.contains("read-back mismatch"),
+        "{error}"
+    );
+    assert_eq!(status.borrow().mode, Mode::Hold);
+    let session = state.inner.into_inner().session.unwrap();
+    session.tx.close();
+    session.task.await.unwrap();
+    feedback.abort();
+}
+
+#[tokio::test]
+async fn disconnect_with_enabled_drives_stops_heartbeat_and_leaves_motor_modes_untouched() {
+    for control in [Control::Hold, Control::Float] {
+        let can = Arc::new(Network::default());
+        can.drives.lock().unwrap().nmt.fill(127);
+        let feedback = tokio::spawn(can.clone().feedback());
+        let (_, tx, _status, task) = start_gp80_session(&can).await;
+        let gains = Gains {
+            kp: [0.; AXES],
+            kd: [0.; AXES],
+            damping: 0.1,
+        };
+        tx.request(|r| Command::Activate(control, gains, r))
+            .await
+            .unwrap();
+        let (seen, readback) = oneshot::channel();
+        can.drives.lock().unwrap().delay_target = Some(seen);
+        let motion = serde_json::from_str(r#"{"kind":"gp80","target":"open","speed":0.01,"acceleration":0.05,"max_torque_permille":120}"#).unwrap();
+        let gripper = tx.request(|r| Command::MoveGripper(motion, r));
+        tokio::time::timeout(Duration::from_secs(2), readback)
+            .await
+            .unwrap()
+            .unwrap();
+
+        tx.close();
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("disconnect must finish while the gripper readback is pending")
+            .unwrap();
+        assert!(gripper.await.unwrap_err().contains("interrupted"));
+        let heartbeats = {
+            let drives = can.drives.lock().unwrap();
+            assert_eq!(&drives.mode[1..=6], &[4; AXES]);
+            assert_ne!(drives.mode[usize::from(TOOL)], 0);
+            assert!(drives.host_heartbeats > 0);
+            drives.host_heartbeats
+        };
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(can.drives.lock().unwrap().host_heartbeats, heartbeats);
+        feedback.abort();
+    }
+}
+
+#[tokio::test]
+async fn switching_to_float_tracks_the_hand_guided_position_on_the_bus() {
+    let can = Arc::new(Network::default());
+    can.drives.lock().unwrap().nmt.fill(127);
+    let feedback = tokio::spawn(can.clone().feedback());
+    let (installation, tx, mut status, task) = start_gp80_session(&can).await;
+    let gains = Gains {
+        kp: [1.; AXES],
+        kd: [0.; AXES],
+        damping: 0.1,
+    };
+    for mode in [Control::Hold, Control::Float] {
+        tx.request(|r| Command::Activate(mode, gains, r))
+            .await
+            .unwrap();
+    }
+
+    let moved = SignedQ8_24::from_revolutions(0.005).unwrap();
+    can.drives.lock().unwrap().j1_position = moved.raw();
+    let expected_q = installation.offset[0] + TAU * moved.to_revolutions();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        status.wait_for(|s| {
+            s.mode == Mode::Float
+                && s.feedback
+                    .as_ref()
+                    .is_some_and(|f| (f.q[0] - expected_q).abs() < 1e-8)
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let expected = hex_motor::meow_motor::CompressedMitTarget {
+        position: moved.to_revolutions() as f32,
+        ..hex_motor::meow_motor::CompressedMitTarget::ZERO
+    }
+    .to_le_bytes(&BusConfig::firefly_y6(None).mapping);
+    {
+        let drives = can.drives.lock().unwrap();
+        let commanded = drives.requests[0]
+            .iter()
+            .rev()
+            .find_map(|request| match request {
+                Request::HostPdo(0x18a, bytes) => Some(&bytes[6..8]),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            commanded,
+            &expected[6..8],
+            "J1 MIT position follows the measured hand-guided pose"
+        );
+    }
+    tx.close();
+    task.await.unwrap();
+    feedback.abort();
+}
+
+#[tokio::test]
+async fn initial_factory_read_error_reports_the_axis_and_connect_can_be_retried() {
+    let can = Arc::new(Network::default());
+    {
+        let mut drives = can.drives.lock().unwrap();
+        drives.nmt.fill(127);
+        drives.fail_next_j3_read = true;
+    }
+    let feedback = tokio::spawn(can.clone().feedback());
+    let config = BusConfig::firefly_y6(Some(TOOL));
+    let error = initialize_arm(can.clone(), config.clone(), &[])
+        .await
+        .err()
+        .unwrap();
+    assert!(error.contains("(3,") && error.contains("0x08000020"), "{error}");
+    let arm = initialize_arm(can.clone(), config, &[]).await.unwrap();
+    assert_eq!(
+        arm.cached_factory_calibration(CAL_AXIS)
+            .unwrap()
+            .valid()
+            .unwrap()
+            .torque
+            .factor,
+        1.
+    );
+    feedback.abort();
+}
+
+#[tokio::test]
+async fn reread_one_axis_then_brake_and_release_during_delayed_gripper_readback() {
+    let can = Arc::new(Network::default());
+    {
+        let mut drives = can.drives.lock().unwrap();
+        drives.nmt.fill(127);
+        drives.mode[usize::from(CAL_AXIS)] = 0xa1;
+        drives.detail[usize::from(TOOL)] = 0x80;
+    }
+    let feedback_task = tokio::spawn(can.clone().feedback());
+    let (installation, tx, mut status, task) = start_gp80_session(&can).await;
+    assert_eq!(
+        status.borrow().factory[2],
+        FactoryReading::Valid { factor: 1. }
+    );
+    {
+        let drives = can.drives.lock().unwrap();
+        assert_eq!(&drives.calibration_reads[1..=6], &[1; AXES]);
+        assert_eq!(drives.calibration_reads[usize::from(TOOL)], 0);
+    }
     let gains = Gains {
         kp: [0.; AXES],
         kd: [0.; AXES],
@@ -716,11 +986,16 @@ async fn reread_one_axis_then_brake_and_release_during_delayed_gripper_readback(
     let limits: Limits =
         serde_json::from_str(r#"{"velocity":0.5,"acceleration":1,"jerk":4}"#).unwrap();
 
-    assert!(tx
-        .request(|r| Command::Activate(Control::Hold, gains, r))
-        .await
-        .unwrap_err()
-        .contains("J3"));
+    can.drives.lock().unwrap().fail_next_j3_read = true;
+    assert!(matches!(
+        tx.request(|r| Command::ReadFactory(CAL_AXIS, r))
+            .await
+            .unwrap(),
+        FactoryReading::Error {
+            last_valid: Some(1.),
+            ..
+        }
+    ));
     let mut expected_reads = can.drives.lock().unwrap().calibration_reads;
     expected_reads[usize::from(CAL_AXIS)] += 1;
     assert_eq!(
@@ -760,7 +1035,6 @@ async fn reread_one_axis_then_brake_and_release_during_delayed_gripper_readback(
         can.emit(pending_reply);
         if release {
             assert_eq!(status.borrow().mode, Mode::Monitor);
-            assert!(!active.load(Ordering::Acquire));
             for node in NODES {
                 assert_eq!(can.drives.lock().unwrap().mode[usize::from(node)], 0);
             }
@@ -778,8 +1052,7 @@ async fn reread_one_axis_then_brake_and_release_during_delayed_gripper_readback(
             assert_eq!(&can.drives.lock().unwrap().mode[1..=6], &[4; AXES]);
         }
     }
-    // Lost telemetry is not proof of Disabled. A failed enable on an offline
-    // group must stay in recovery and must not authorize closing the session.
+    // Without telemetry the session remains in recovery until disconnected.
     feedback_task.abort();
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert!(tx
@@ -788,8 +1061,9 @@ async fn reread_one_axis_then_brake_and_release_during_delayed_gripper_readback(
         .is_err());
     tokio::time::sleep(Duration::from_millis(120)).await;
     assert_eq!(status.borrow().mode, Mode::Recovery);
-    assert!(active.load(Ordering::Acquire));
-    assert!(tx.request(Command::Close).await.is_err());
-    // This is an in-memory network: abort only the test worker during cleanup.
-    task.abort();
+    tx.close();
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("disconnect must finish without telemetry")
+        .unwrap();
 }

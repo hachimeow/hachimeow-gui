@@ -390,8 +390,8 @@ export const TUTORIALS: Record<string, Slide[]> = {
       en: "Move a joint slider or enter a TCP target in the base frame. The solid model follows the encoders. The green ghost and curve show the path to the target. Replay it or scrub the timeline. Select Move to target from current pose to drive from the latest measured pose to the previewed endpoint.",
     } },
     { title: { zh: "重力补偿与手动拖动", en: "Gravity compensation and hand-guiding" }, body: {
-      zh: "展开下方的重力前馈补偿系数，按关节调整后点击「应用系数」。位置保持、轨迹运动、减速停止和手动拖动共用这六个值。拖动时位置刚度为零，阻尼可调。托住机械臂后，可将主臂和已安装的夹爪一起失能，再断开连接。",
-      en: "Expand the gravity feedforward settings below, adjust the joint multipliers and select Apply scales. Holding, moving, braking and hand-guiding share these six values. Hand-guiding uses zero position stiffness and adjustable damping. Support the arm before releasing the drives and disconnecting.",
+      zh: "展开下方的重力前馈补偿系数，按关节调整后点击「应用系数」。位置保持、轨迹运动、减速停止和手动拖动共用这六个值。拖动时位置刚度为零，阻尼可调。机械臂使能时可直接点击「断开」。断开后上位机停止发送心跳，电机会在心跳超时后执行已配置的动作，例如切换为高阻尼。如需手动失能，请先托住机械臂。",
+      en: "Expand the gravity feedforward settings below, adjust the joint multipliers and select Apply scales. Holding, moving, braking and hand-guiding share these six values. Hand-guiding uses zero position stiffness and adjustable damping. You can select Disconnect while the arm is enabled. This stops the host heartbeat. Drives configured for high damping on heartbeat timeout enter that mode when the timeout expires. Support the arm before using manual release.",
     } },
     { title: { zh: "夹爪开合", en: "Gripper control" }, body: {
       zh: "选择全开、全闭或输入目标，绿色虚影显示目标开度。GP80 使用两指全宽（mm），GR80 使用单爪角（rad）。进入位置保持或拖动模式后，点击「执行夹爪目标」下发指令。夹爪可单独失能。",

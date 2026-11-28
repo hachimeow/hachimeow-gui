@@ -22,7 +22,7 @@ pub(super) enum Command {
     Release(Reply),
     Offsets(Q, Reply),
     ReadFactory(u8, Reply<FactoryReading>),
-    Close(Reply),
+    Close,
 }
 
 #[derive(Clone)]
@@ -63,6 +63,11 @@ impl Sender {
 
     pub(super) fn same_session(&self, other: &Self) -> bool {
         self.normal.same_channel(&other.normal)
+    }
+
+    pub(super) fn close(&self) {
+        // The caller joins the worker, including when it has already exited.
+        let _ = self.priority.send(Command::Close);
     }
 
     // Enqueue before returning the future. Workspace guards only protect submission.
@@ -133,7 +138,7 @@ impl Inbox {
         tokio::select! {
             biased;
             urgent = self.priority.recv() => {
-                let _ = reply.send(Err("Gripper request interrupted by brake or release. Check measured gripper state.".into()));
+                let _ = reply.send(Err("Gripper request interrupted. Check measured gripper state.".into()));
                 urgent
             }
             result = operation => {
@@ -172,7 +177,7 @@ mod tests {
                     Command::Stop(_, r) if !release => r.send(Ok(())).unwrap(),
                     _ => panic!("expected the submitted priority command"),
                 }
-                assert!(matches!(inbox.recv().await, Some(Command::Close(_))));
+                assert!(matches!(inbox.recv().await, Some(Command::Offsets(..))));
             });
             running.await.unwrap();
             if release {
@@ -183,7 +188,7 @@ mod tests {
             assert!(result.await.unwrap().unwrap_err().contains("interrupted"));
             // Simulate the continuation of an older execute still awaiting enable confirmation.
             let late = sender.request_at(epoch, |r| Command::Move(vec![1.; 6], limits, r));
-            let _close = sender.request(Command::Close);
+            let _offsets = sender.request(|r| Command::Offsets([0.; 6], r));
             worker.await.unwrap();
             assert!(stale.await.unwrap_err().contains("superseded"));
             assert!(late.await.unwrap_err().contains("superseded"));

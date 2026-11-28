@@ -1,13 +1,7 @@
 import { Button, InputNumber, Slider, Space } from "antd";
 import { useI18n } from "../i18n";
 import { formatMeowModeDisplay } from "../meowMotorUi";
-import { gripperUnits, type GripperMotion, type MountedTool, type ToolFeedback } from "../rawArm";
-
-export interface GripperSettings {
-  speed: number | null;
-  acceleration: number | null;
-  torque: number | null;
-}
+import { gripperProfile, gripperUnits, type GripperMotion, type GripperSettings, type MountedTool, type ToolFeedback } from "../rawArm";
 
 interface Props {
   tool: MountedTool;
@@ -30,19 +24,14 @@ export function RawArmGripper({ tool, feedback, target, setTarget, settings, set
   const { lower, upper } = tool.joint;
   const { speed, acceleration, torque } = settings;
   const label = rotary ? (zh ? "单爪角" : "jaw angle") : (zh ? "开口全宽" : "full opening");
-  const valid = target !== null && target >= lower && target <= upper
-    && speed !== null && Number.isFinite(speed) && speed > 0
-    && acceleration !== null && Number.isFinite(acceleration) && acceleration > 0
-    && torque !== null && Number.isInteger(torque) && torque >= 0 && torque <= 1000;
+  const profile = gripperProfile(tool.kind, settings);
+  const valid = target !== null && target >= lower && target <= upper && profile !== null;
 
   function execute() {
     if (!canMove || !valid) return;
     move({
-      kind: tool.kind,
+      ...profile,
       target: target === tool.closed ? "closed" : target === tool.open ? "open" : { position: target * displayPerJoint * siPerDisplay },
-      speed: speed * siPerDisplay,
-      acceleration: acceleration * siPerDisplay,
-      max_torque_permille: torque,
     });
   }
 

@@ -1,7 +1,9 @@
 use super::model::{ToolInfo, ToolKind};
 use hex_arm::hardware::{
-    Gr80Limits, Gr80Target, GripperLimits, GripperTarget, MeowMotorLogic, Servo,
+    Gr80Limits, Gr80Target, GripperLimits, GripperTarget, MeowMotorLogic, Servo, ToolEncoder,
 };
+use hex_arm::JointSpec;
+use hex_motor::meow_motor::{MeowMotorMode, MeowProfileLimits, SignedQ8_24};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
@@ -15,12 +17,62 @@ enum Opening {
 
 /// GP80 commands use full opening in metres. GR80 commands use its URDF input angle in radians.
 #[derive(Deserialize)]
-pub(crate) struct GripperMotion {
-    kind: ToolKind,
-    target: Opening,
+pub(crate) struct GripperProfile {
+    pub(super) kind: ToolKind,
     speed: f64,
     acceleration: f64,
     max_torque_permille: u16,
+}
+
+impl GripperProfile {
+    /// Check the whole tool command before allowing the arm trajectory to start.
+    pub(super) fn park(
+        self,
+        measured: &ToolFeedback,
+        joint: &JointSpec,
+        encoder: ToolEncoder,
+    ) -> anyhow::Result<GripperMotion> {
+        anyhow::ensure!(
+            measured.mode_display.is_some_and(
+                |mode| mode == 0 || mode == MeowMotorMode::ProfilePosition.command_code()
+            ),
+            "Gripper must be disabled or in Profile Position before parking"
+        );
+        anyhow::ensure!(
+            joint.lower <= 0. && 0. <= joint.upper,
+            "Gripper zero is outside the model limits"
+        );
+        anyhow::ensure!(
+            self.speed.is_finite()
+                && self.speed > 0.
+                && self.acceleration.is_finite()
+                && self.acceleration > 0.
+                && self.max_torque_permille <= 1000,
+            "Gripper speed and acceleration must be positive and torque must be 0–1000‰"
+        );
+        SignedQ8_24::from_revolutions(-encoder.offset / encoder.units_per_rev)?;
+        let units = if self.kind == ToolKind::Gp80 { 2. } else { 1. };
+        let scale = encoder.units_per_rev.abs();
+        let speed = self.speed / units;
+        let acceleration = self.acceleration / units;
+        MeowProfileLimits {
+            velocity_rev_per_s: (speed.min(joint.velocity) / scale) as f32,
+            acceleration_rev_per_s2: (acceleration.min(joint.acceleration) / scale) as f32,
+            deceleration_rev_per_s2: (acceleration.min(joint.deceleration) / scale) as f32,
+        }
+        .validate()?;
+        Ok(GripperMotion {
+            profile: self,
+            target: Opening::Position(0.),
+        })
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct GripperMotion {
+    #[serde(flatten)]
+    profile: GripperProfile,
+    target: Opening,
 }
 
 impl GripperMotion {
@@ -30,7 +82,8 @@ impl GripperMotion {
         mounted: Option<&ToolInfo>,
         period: Duration,
     ) -> hex_arm::Result<()> {
-        match self.kind {
+        let profile = self.profile;
+        match profile.kind {
             ToolKind::Gp80 => {
                 let target = match self.target {
                     Opening::Open => GripperTarget::Open,
@@ -38,9 +91,9 @@ impl GripperMotion {
                     Opening::Position(width) => GripperTarget::Width(width),
                 };
                 let limits = GripperLimits {
-                    width_speed_m_s: self.speed,
-                    width_acceleration_m_s2: self.acceleration,
-                    max_torque_permille: self.max_torque_permille,
+                    width_speed_m_s: profile.speed,
+                    width_acceleration_m_s2: profile.acceleration,
+                    max_torque_permille: profile.max_torque_permille,
                 };
                 servo.command_gripper(target, limits, period).await?;
             }
@@ -56,9 +109,9 @@ impl GripperMotion {
                     Opening::Position(angle) => angle,
                 };
                 let limits = Gr80Limits {
-                    speed_rad_s: self.speed,
-                    acceleration_rad_s2: self.acceleration,
-                    max_torque_permille: self.max_torque_permille,
+                    speed_rad_s: profile.speed,
+                    acceleration_rad_s2: profile.acceleration,
+                    max_torque_permille: profile.max_torque_permille,
                 };
                 servo
                     .command_gr80(Gr80Target::Angle(angle), limits, period)

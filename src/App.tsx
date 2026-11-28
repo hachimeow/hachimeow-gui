@@ -96,8 +96,8 @@ export default function App() {
   useEffect(() => {
     const subscription = listen("raw-arm-close-blocked", () => {
       setTool("rawArm");
-      message.info(lang === "zh" ? "请先完成当前操作；若机械臂已使能，托住并手动失能，再断开机械臂 CAN 会话后关闭窗口。" :
-        "Finish the current operation; support and release enabled drives, then disconnect the arm CAN session before closing the window.");
+      message.info(lang === "zh" ? "请等待当前操作完成，点击「断开」结束机械臂 CAN 会话，再关闭窗口。" :
+        "Wait for the current operation to finish, then select Disconnect to end the arm CAN session before closing the window.");
     }).catch(() => undefined);
     return () => { void subscription.then(unlisten => unlisten?.()); };
   }, [lang, message]);

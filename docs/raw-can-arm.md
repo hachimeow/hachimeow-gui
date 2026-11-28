@@ -108,11 +108,12 @@ J3 offset into the new model.
 - Synchronized the rotated description from the new SSH origin, recorded its
   major version, and removed the legacy J3 default offset. Preserved regression
   coverage for folded calibration in both coordinate conventions.
-- Blocked window close during initialization and for an open arm session. An
-  enable request can be queued before the driver's active flag changes, so the
-  active flag alone was insufficient. Release and disconnect before closing.
-- Removed the inference that an offline node is Disabled. Failed activation
-  without telemetry stays in recovery and cannot authorize session close.
+- Wait for initialization to finish and disconnect the arm session before
+  closing the window. Disconnect is available while the drives are enabled.
+  Ending the session stops the host heartbeat. Drives configured for high
+  damping on heartbeat timeout enter that mode when the timeout expires.
+- After a failed activation, the session reports recovery while drive feedback
+  is unavailable. The operator can also disconnect in recovery.
 - Verified that planning stays off the servo task, CAN ownership is exclusive,
   brake/release supersede queued motion, and failed calibration reads are
   distinguishable from absent calibration data.

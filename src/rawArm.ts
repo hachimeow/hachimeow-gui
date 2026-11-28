@@ -31,9 +31,15 @@ export type FactoryReading =
   | { state: "error"; error: string; last_valid: number | null };
 export type ArmTarget = { kind: "joints"; q: number[] } | { kind: "tcp"; xyz: number[]; rpy: number[] | null };
 export interface ArmPreview { id: number; goal: number[]; duration: number; tcp: Pose; joints: number[][]; path: number[][] }
-export interface GripperMotion {
-  kind: ToolKind; target: "open" | "closed" | { position: number };
+export interface GripperProfile {
+  kind: ToolKind;
   speed: number; acceleration: number; max_torque_permille: number;
+}
+export interface GripperMotion extends GripperProfile { target: "open" | "closed" | { position: number } }
+export interface GripperSettings {
+  speed: number | null;
+  acceleration: number | null;
+  torque: number | null;
 }
 export interface ToolFeedback { position: number; model_position: number; velocity: number | null; torque_permille: number | null; mode_display: number | null }
 export interface ArmFeedback {
@@ -75,6 +81,8 @@ export const rawArm = {
   setGravityScale: (scale: number[]) => invoke<void>("raw_arm_set_gravity_scale", { scale }),
   setGoalTolerance: (tolerance: GoalTolerance) => invoke<void>("raw_arm_set_goal_tolerance", { tolerance }),
   execute: (id: number, gains: ArmGains) => invoke<void>("raw_arm_execute", { id, gains }),
+  park: (gains: ArmGains, limits: MotionLimits, gripper: GripperProfile | null) =>
+    invoke<void>("raw_arm_park", { gains, limits, gripper }),
   moveGripper: (motion: GripperMotion) => invoke<void>("raw_arm_move_gripper", { motion }),
   disableGripper: () => invoke<void>("raw_arm_disable_gripper"),
   offsets: (offsets: number[]) => invoke<void>("raw_arm_offsets", { offsets }),
@@ -110,6 +118,14 @@ export const gripperUnits = {
   gp80: { displayPerJoint: 2000, siPerDisplay: 0.001, unit: "mm", step: 0.1 },
   gr80: { displayPerJoint: 1, siPerDisplay: 1, unit: "rad", step: 0.01 },
 } as const;
+
+export function gripperProfile(kind: ToolKind, { speed, acceleration, torque }: GripperSettings): GripperProfile | null {
+  if (speed === null || !Number.isFinite(speed) || speed <= 0
+    || acceleration === null || !Number.isFinite(acceleration) || acceleration <= 0
+    || torque === null || !Number.isInteger(torque) || torque < 0 || torque > 1000) return null;
+  const { siPerDisplay } = gripperUnits[kind];
+  return { kind, speed: speed * siPerDisplay, acceleration: acceleration * siPerDisplay, max_torque_permille: torque };
+}
 
 export function samplePreview(preview: ArmPreview, fraction: number): number[] {
   const last = preview.joints.length - 1;

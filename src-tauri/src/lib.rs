@@ -262,6 +262,7 @@ pub fn run() {
             raw_arm::raw_arm_set_gravity_scale,
             raw_arm::raw_arm_set_goal_tolerance,
             raw_arm::raw_arm_execute,
+            raw_arm::raw_arm_park,
             raw_arm::raw_arm_move_gripper,
             raw_arm::raw_arm_disable_gripper,
             raw_arm::raw_arm_offsets,

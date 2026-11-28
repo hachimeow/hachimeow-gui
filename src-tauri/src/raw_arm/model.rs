@@ -9,6 +9,7 @@ use std::f64::consts::TAU;
 
 pub(super) const AXES: usize = 6;
 pub(super) type Q = [f64; AXES];
+pub(super) const PARK_POSITION: Q = [0., -1.57, 1.57, 0., 0., 0.];
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -118,9 +119,9 @@ pub(crate) struct ModelInfo {
 }
 
 fn preset_poses(model: &ArmModel, arm: &urdf_rs::Robot) -> (Q, Q) {
-    let nominal: Q = [0., -1.57, 1.57, 0., 0., 0.];
-    let home =
-        std::array::from_fn(|i| nominal[i].clamp(model.joints()[i].lower, model.joints()[i].upper));
+    let home = std::array::from_fn(|i| {
+        PARK_POSITION[i].clamp(model.joints()[i].lower, model.joints()[i].upper)
+    });
 
     // Firefly's physical elbow angle is the J3 origin pitch plus the joint reading.
     // Account for that pitch when computing the folded calibration pose.
@@ -250,6 +251,15 @@ pub(crate) struct Preview {
     tcp: Pose,
     joints: Vec<Vec<f64>>,
     path: Vec<[f64; 3]>,
+}
+
+pub(super) fn check_parking_trajectory(
+    model: &ArmModel,
+    start: &JointState,
+    limits: Limits,
+) -> anyhow::Result<()> {
+    model.plan_joints(start, &PARK_POSITION, &limits.axes()?)?;
+    Ok(())
 }
 
 pub(super) fn plan(
@@ -541,6 +551,23 @@ mod tests {
         // The serial FK solver computes link transforms in single precision.
         assert!(distance < 1e-6, "TCP positions differ by {distance} m");
         assert!(angle < 1e-6, "TCP rotations differ by {angle} rad");
+    }
+
+    #[test]
+    fn parking_rejects_an_imported_joint_limit_that_excludes_the_requested_angle() {
+        let mut robot = urdf_rs::read_from_string(&product("firefly_y6")).unwrap();
+        robot
+            .joints
+            .iter_mut()
+            .find(|j| j.name == "joint_3")
+            .unwrap()
+            .limit
+            .upper = 1.;
+        let (arm, info) = load(&urdf_rs::write_to_string(&robot).unwrap(), None).unwrap();
+        assert_eq!(info.home[2], 1.);
+        let error =
+            check_parking_trajectory(&arm, &JointState::at_rest(&info.home), limits()).unwrap_err();
+        assert!(error.to_string().contains("joint_3"), "{error}");
     }
 
     #[test]
