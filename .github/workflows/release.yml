@@ -42,7 +42,7 @@ jobs:
         uses: actions/checkout@v6
         with:
           repository: hachimeow/hex-arm
-          ref: f64a5fff4cf89952cfb2349ee4f1d98becaf6a5a
+          ref: 54f2ca4b26bf91701a2a678cba7e6178a979712b
           path: _arm
       - name: Place arm driver in the sibling layout
         shell: bash
@@ -90,7 +90,7 @@ jobs:
         uses: actions/checkout@v6
         with:
           repository: hachimeow/hex-arm
-          ref: f64a5fff4cf89952cfb2349ee4f1d98becaf6a5a
+          ref: 54f2ca4b26bf91701a2a678cba7e6178a979712b
           path: _arm
       - name: Place arm driver in the sibling layout
         shell: bash
@@ -149,7 +149,7 @@ jobs:
         uses: actions/checkout@v6
         with:
           repository: hachimeow/hex-arm
-          ref: f64a5fff4cf89952cfb2349ee4f1d98becaf6a5a
+          ref: 54f2ca4b26bf91701a2a678cba7e6178a979712b
           path: _arm
       - name: Place arm driver in the sibling layout
         shell: bash

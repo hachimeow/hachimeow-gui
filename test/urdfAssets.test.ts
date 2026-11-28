@@ -16,11 +16,11 @@ import {
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
-test("generated package map contains every current hex-descriptions product", () => {
+test("generated package map contains every current meow-descriptions product", () => {
   assert.deepEqual(
     Object.fromEntries(Object.entries(URDF_ASSET_PRODUCTS).map(([model, product]) => [model, product.version])),
     {
-      firefly_y6: "1.1.0",
+      firefly_y6: "2.0.0",
       gp80: "0.2.0",
       gr80: "0.0.1",
       lifta70: "0.0.1",

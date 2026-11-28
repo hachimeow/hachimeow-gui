@@ -88,8 +88,8 @@ export function defaultRawArmPreferences(): RawArmPreferences {
   return {
     installation: {
       direction: [-1, -1, 1, 1, 1, 1],
-      // Match the canonical Firefly Y6 coordinates used by hex-controller.
-      offset: [0, 0, Math.PI / 2, 0, 0, 0],
+      // J3 origin is rotated in the model; do not add the legacy host-side π/2.
+      offset: Array(6).fill(0),
       factor: Array(6).fill(null),
       max_torque_permille: Array(6).fill(null),
       finger_m_per_rev: 0.007 * TAU,

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-// Vendored web assets are generated from hex-descriptions. The source working
+// Vendored web assets are generated from meow-descriptions. The source working
 // tree (not its git HEAD) is intentional: mechanical changes are often reviewed
 // in both repositories before the descriptions commit is published.
 
@@ -34,7 +34,7 @@ function usage() {
 
 function parseArgs(argv) {
   const command = argv[0];
-  let source = path.resolve(repoRoot, "../hex-descriptions");
+  let source = path.resolve(repoRoot, "../meow-descriptions");
   for (let i = 1; i < argv.length; i += 1) {
     if (argv[i] === "--source" && argv[i + 1]) {
       source = path.resolve(repoRoot, argv[++i]);
@@ -337,7 +337,7 @@ async function validateUpstream(sourceRoot) {
     });
   } catch (error) {
     const details = [error?.stdout, error?.stderr].filter(Boolean).join("\n").trim();
-    throw new Error(`hex-descriptions validator failed${details ? `:\n${details}` : ""}`, { cause: error });
+    throw new Error(`meow-descriptions validator failed${details ? `:\n${details}` : ""}`, { cause: error });
   }
 }
 
@@ -345,7 +345,7 @@ async function compareUpstream(expected) {
   const current = await readManifest();
   const wanted = `${JSON.stringify(expected.manifest, null, 2)}\n`;
   const got = `${JSON.stringify(current, null, 2)}\n`;
-  if (got !== wanted) throw new Error("generated manifest differs from the current hex-descriptions working tree; run npm run urdf:sync");
+  if (got !== wanted) throw new Error("generated manifest differs from the current meow-descriptions working tree; run npm run urdf:sync");
   await verifyGenerated(current);
 }
 

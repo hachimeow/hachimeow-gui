@@ -323,7 +323,7 @@ mod tests {
         assert_eq!(jaw.kind, ToolKind::Gr80);
         assert_eq!(jaw.joint.name, "jaw_joint1");
         assert_eq!((jaw.joint.lower, jaw.joint.upper), (0., 0.6));
-        let q = [0.2, -0.35, 1.45, 0.1, -0.25, 0.2];
+        let q = [0.2, -0.35, -0.12, 0.1, -0.25, 0.2];
         for m in [&mounted, &rotary] {
             let tool_delta = bare.flange_pose(&q).unwrap().inverse() * m.tcp_pose(&q).unwrap();
             assert!((tool_delta.translation.vector.z - 0.13).abs() < 1e-6);
@@ -388,8 +388,8 @@ mod tests {
     #[test]
     fn parked_feedback_seeds_joint_and_tcp_previews_within_the_limits() {
         let (model, _) = load(&product("firefly_y6"), Some(&product("gp80"))).unwrap();
-        let measured = [0., -1.5719, 3.1404, 0., 0., 0.];
-        let boundary = [0., -1.57, 3.14, 0., 0., 0.];
+        let measured = [0., -1.5719, 1.5704, 0., 0., 0.];
+        let boundary = [0., -1.57, 1.57, 0., 0., 0.];
         let (actual, seed) = feedback_poses(&model, &measured).unwrap();
         let PreviewSeed::Ready { q, tcp } = &seed else {
             panic!("expected a valid parked pose")
@@ -438,29 +438,30 @@ mod tests {
     #[test]
     fn firefly_models_share_home_joint_angles_and_the_physical_folded_pose() {
         let xml = product("firefly_y6");
-        let (legacy_arm, legacy) = load(&xml, None).unwrap();
-        assert_eq!((legacy.joints[2].lower, legacy.joints[2].upper), (0., 3.14));
-        assert_eq!(legacy.home, [0., -1.57, 1.57, 0., 0., 0.]);
-        assert_eq!(legacy.folded, [0., -1.57, 3.14, 0., 0., 0.]);
+        let (arm, info) = load(&xml, None).unwrap();
+        let j3 = &info.joints[2];
+        assert_eq!((j3.lower, j3.upper), (-1.57, 1.57));
+        assert_eq!(info.home, [0., -1.57, 1.57, 0., 0., 0.]);
+        assert_eq!(info.folded, [0., -1.57, 1.57, 0., 0., 0.]);
 
-        // Exercise the proposed coordinate migration without changing canonical assets.
         let mut robot = urdf_rs::read_from_string(&xml).unwrap();
         let j3 = robot
             .joints
             .iter_mut()
             .find(|j| j.name == "joint_3")
             .unwrap();
-        j3.origin.rpy.0[1] = 1.57;
-        j3.limit.lower = -1.57;
-        j3.limit.upper = 1.57;
-        let (migrated_arm, migrated) =
-            load(&urdf_rs::write_to_string(&robot).unwrap(), None).unwrap();
-        assert_eq!(migrated.home, legacy.home);
-        assert_eq!(migrated.folded, [0., -1.57, 1.57, 0., 0., 0.]);
-        let tcp = legacy_arm.tcp_pose(&legacy.folded).unwrap();
-        let migrated_tcp = migrated_arm.tcp_pose(&migrated.folded).unwrap();
-        let distance = (tcp.translation.vector - migrated_tcp.translation.vector).norm();
-        let angle = tcp.rotation.angle_to(&migrated_tcp.rotation);
+        j3.origin.rpy.0[1] = 0.;
+        j3.limit.lower = 0.;
+        j3.limit.upper = 3.14;
+        let (old_arm, old) = load(&urdf_rs::write_to_string(&robot).unwrap(), None).unwrap();
+        assert_eq!(old.home, info.home);
+        assert_eq!(old.folded, [0., -1.57, 3.14, 0., 0., 0.]);
+
+        let tcp = arm.tcp_pose(&info.folded).unwrap();
+        let old_tcp = old_arm.tcp_pose(&old.folded).unwrap();
+        let distance = (tcp.translation.vector - old_tcp.translation.vector).norm();
+        let angle = tcp.rotation.angle_to(&old_tcp.rotation);
+        // The serial FK solver computes link transforms in single precision.
         assert!(distance < 1e-6, "TCP positions differ by {distance} m");
         assert!(angle < 1e-6, "TCP rotations differ by {angle} rad");
     }

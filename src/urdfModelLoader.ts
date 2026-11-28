@@ -57,7 +57,7 @@ type GeneratedManifest = {
 
 const manifest = assetManifest as GeneratedManifest;
 
-/** Canonical package roots generated from the current hex-descriptions assets. */
+/** Canonical package roots generated from the current meow-descriptions assets. */
 export const URDF_PACKAGE_ROOTS: Readonly<Record<string, string>> = Object.freeze({ ...manifest.packageRoots });
 export const DEFAULT_ARM_URDF_URL = manifest.products.firefly_y6.urdfUrl;
 export const URDF_ASSET_PRODUCTS = manifest.products;

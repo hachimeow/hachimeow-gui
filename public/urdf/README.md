@@ -1,15 +1,15 @@
 # URDF web assets
 
-`packages/` is generated from the current `hex-descriptions/products/*` files.
+`packages/` is generated from the current `meow-descriptions/products/*` files.
 Do not edit meshes or URDF files here by hand.
 
-- `npm run urdf:sync` first runs `hex-descriptions/tools/validate.py`, then
+- `npm run urdf:sync` first runs `meow-descriptions/tools/validate.py`, then
   copies each product's URDF and `meshes/visual/` into a
   package/version/content-hash directory and regenerates the SHA-256 manifest.
   The content segment prevents an unchanged semantic version from mixing old
   browser-cached STL files with newly synchronized files.
 - `npm run urdf:check-upstream` checks this checkout against the neighboring
-  `hex-descriptions` working tree without changing files.
+  `meow-descriptions` working tree without changing files.
 - `npm run urdf:verify` checks only committed files and the generated manifest;
   it is suitable for a standalone CI/release checkout and runs before builds.
 

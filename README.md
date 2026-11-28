@@ -63,9 +63,13 @@ GR80 model spans 0 to 0.6 rad and provides the nominal encoder scale of
 2.4 rad/rev. Set the signed scale and zero offset for the installed gripper
 under installation calibration. Each new run of this tool starts with
 the built-in settings. Reconnecting within the open panel keeps the edits for that run.
-The bundled model retains the controller-compatible J3 offset of π/2. Imported
-models need installation calibration in their own coordinates; do not copy old
-offsets into a model with a changed joint origin. See [Raw CAN arm integration](docs/raw-can-arm.md).
+The bundled Firefly Y6 2.0.0 model uses the rotated J3 origin and a default J3
+host offset of 0. This keeps the motor's single-turn wrap boundary away from
+the folded working region, including before the first position sample arrives.
+Do not add the legacy π/2 offset to this model. Assets are synchronized from
+`../meow-descriptions` (`git@github.com:hachimeow/meow-descriptions.git`).
+See [Raw CAN arm integration](docs/raw-can-arm.md) for source revisions and
+the separate migration needed by consumers of the old coordinates.
 
 ### 1. System libraries (Linux)
 

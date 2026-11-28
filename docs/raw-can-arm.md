@@ -32,14 +32,22 @@ The dependencies were first cloned without source modifications:
 
 Both retain a `source` remote pointing to the original repository. The existing
 `../hex-descriptions` checkout and its uncommitted product/tool work were not
-replaced. The new description checkout also retains the colleague's `fix`
-branch at `a554db2` for a later coordinated model migration.
+replaced.
+
+The current description source is `../meow-descriptions`, with SSH origin
+`git@github.com:hachimeow/meow-descriptions.git`. It was initialized from the
+colleague's `fix` branch at `a554db2b48b43471876c15525ff496f7f901327f` and retains
+the original repository as its `source` remote. Commit
+`bf21b7487655339397f826d2716c2e83612ee4d3` adds HachiMeow metadata and records
+the Firefly coordinate migration as description version 2.0.0. URDF and mesh
+files are byte-identical to the source `fix` revision.
 
 ## Build inputs
 
 The GUI uses a sibling `../hex-arm` checkout. Its reviewed revision is
-`f64a5fff4cf89952cfb2349ee4f1d98becaf6a5a`. That revision replaces the original
-library's sibling-path `hex-motor` dependency with the published 0.3.3 package.
+`54f2ca4b26bf91701a2a678cba7e6178a979712b`. It includes the replacement of the
+library's sibling-path `hex-motor` dependency with the published 0.3.3 package,
+and adapts product regressions to the rotated Firefly coordinates.
 The GUI and arm library therefore resolve one registry motor driver, with no
 second path copy or dependency on a developer's motor checkout.
 
@@ -47,10 +55,10 @@ Every release-workflow job, including version metadata validation, checks out
 this arm revision into `_arm` and makes a local sibling clone at `../hex-arm`.
 The shared protobuf contract retains its existing pinned input.
 
-The new `hachimeow/hex-arm` origin returned `Repository not found` during the
-integration check. Create the repository or grant access, then push the reviewed
-arm revision before running remote GUI CI. No repository was pushed as part of
-this integration.
+The reviewed arm and description revisions are published to their HachiMeow
+origins. The GUI bundles description assets, so an installed application and
+the release workflow do not need a separate description checkout. Developers
+refreshing those assets use `npm run urdf:sync` against `../meow-descriptions`.
 
 ## Description and controller conventions
 
@@ -60,38 +68,46 @@ Existing tests loaded product descriptions to exercise the application APIs.
 
 | Convention | Result |
 | --- | --- |
-| Product lookup | `model.yaml` remains the description contract; the controller's development loader uses sibling `hex-descriptions/products`, while the installed GUI uses its hashed resource manifest. |
+| Product lookup | `model.yaml` remains the description contract; the Raw CAN GUI synchronizes from `meow-descriptions/products` and loads its bundled hashed resource manifest. The controller's development loader still uses its separate `hex-descriptions/products` checkout. |
 | Arm coordinates | Both use `base_link`, `link_6`, and ordered `joint_1` through `joint_6`. Positions are radians, Cartesian lengths are metres, and torques are N·m. |
-| Encoder conversion | The Raw CAN direct-output mapping is `q = offset + direction × 2π × encoder_rev`. Its bundled-model defaults match the controller's directions `[-1,-1,1,1,1,1]` and J3 offset `π/2`. Actual installation calibration still belongs to the hardware and actuator protocol. |
+| Encoder conversion | The Raw CAN direct-output mapping is `q = offset + direction × 2π × encoder_rev`. Directions remain `[-1,-1,1,1,1,1]`. The bundled Firefly 2.0.0 model uses J3 offset `0`; the controller's old 1.x model uses `π/2`. Actual installation calibration still belongs to the hardware and actuator protocol. |
 | GP80 | The model joint is one finger's displacement in metres. GUI commands/readouts use full opening in millimetres, consistent with the controller's `width = 2q` convention. |
 | GR80 | The joint is one jaw's angle in radians. The GUI does not substitute an uncalibrated millimetre opening map; the controller's opening polynomial is also unspecified. |
 | Flange attachment | The tool's `base_link` attaches at arm `link_6`, with `tcp` as its tip. |
 | Calibration and transport | Direction, offsets, torque factors, gripper encoder scales, and CAN bitrate must be verified for the installed hardware. Defaults do not import a controller's complete configuration or authorize simultaneous control. |
 
-The colleague's description `fix` commit declares a changed J3 origin/limit
-convention but leaves Firefly at description version `1.1.0`. Its product
-manifest still lists that zero-point migration as requiring a coordinated
-major version and controller changes. The current controller model retains
-J3 limits `0..3.14` and a `π/2` zero offset.
+The J3 origin rotation is intentional. The motor reports a single-turn
+position in `[-0.5, 0.5)` Rev, and physical travel exceeds the URDF limits.
+Starting folded and crossing the wrap boundary before the first position
+sample makes the initial turn ambiguous; later host-side unwrapping cannot
+recover that missing history. The rotated convention moves the boundary away
+from the folded working region. GUI defaults therefore use zero host J3
+offset, and folded calibration is derived from the selected model.
 
-The integration consequently retains the GUI's previous resource snapshot:
-Firefly `1.1.0 / 7a14c706b9ad102d`, GP80 `0.2.0 / 2f7948bfb2e0dd37`, and
-GR80 `0.0.1 / 44718ccc3740b630`. The imported code still derives folded poses
-for both coordinate conventions. A regression constructs the proposed
-coordinate change in memory without replacing canonical product files.
-Do not copy existing zero offsets into an imported model with a changed joint
-origin. Coordinate migration, semantic versioning, controller limits/presets,
-and re-synchronized GUI resources should be reviewed together.
+The current bundled resources are Firefly `2.0.0 / 82ce267537fd4e54`,
+GP80 `0.2.0 / 2f7948bfb2e0dd37`, GR80 `0.0.1 / 853325dac63714f8`, and
+LiftA70 `0.0.1 / 812556460ddd7b6e`. The Firefly major version records the
+coordinate change; existing package names and resource URIs remain compatible.
+A regression verifies that old and new folded coordinates describe the same
+physical pose. Product CAN regressions choose the equivalent physical starting
+posture in either coordinate convention, with unchanged motion timeouts.
+
+The existing `../hex-controller` retains its old model, J3 limits `0..3.14`,
+and `π/2` zero offset. Adopting the 2.x description there requires migrating
+its limits, offsets, and presets together. Its checkout and the original
+description working tree were left intact. ROS and MoveIt consumers also need
+that coordinated migration before adopting Firefly 2.x. Do not transfer a 1.x
+J3 offset into the new model.
 
 ## Review fixes and validation
 
 - Preserved `hex-motor` 0.3.3, current branding, and existing IMU/OTA paths while
   resolving the import conflicts.
 - Unified motor dependency resolution and added the pinned arm checkout to all
-  CI jobs, so a fresh runner can reproduce the sibling source layout once the
-  dependency commit is available remotely.
-- Kept the canonical resource snapshot and controller-compatible J3 default;
-  preserved tests for both old and proposed folded calibration conventions.
+  CI jobs, so a fresh runner can reproduce the sibling source layout.
+- Synchronized the rotated description from the new SSH origin, recorded its
+  major version, and removed the legacy J3 default offset. Preserved regression
+  coverage for folded calibration in both coordinate conventions.
 - Blocked window close during initialization and for an open arm session. An
   enable request can be queued before the driver's active flag changes, so the
   active flag alone was insufficient. Release and disconnect before closing.
