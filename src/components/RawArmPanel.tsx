@@ -285,6 +285,9 @@ export function RawArmPanel() {
       </Button>
       <Tag color={connected ? "cyan" : "default"}>{modeText}</Tag>
     </div>
+    <p className="raw-arm__detail">{zh
+      ? "初始化前，请停止这条 CAN 总线上的 hex-controller 和其他电机控制程序。"
+      : "Stop hex-controller and other motor control programs on this CAN bus before initializing."}</p>
     {modelError && <Alert type="error" showIcon message={modelError} />}
     {(commandError || status?.error) && <Alert type="error" showIcon message={[commandError, status?.error].filter(Boolean).join(" · ")} />}
     {blockedAxes.length > 0 && <Alert type="warning" showIcon message={zh

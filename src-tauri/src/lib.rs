@@ -235,8 +235,8 @@ pub fn run() {
                     return;
                 }
                 api.prevent_close();
-                if window.app_handle().state::<raw_arm::RawArm>().driving() {
-                    let _ = window.emit("raw-arm-close-active", ());
+                if window.app_handle().state::<raw_arm::RawArm>().blocks_window_close() {
+                    let _ = window.emit("raw-arm-close-blocked", ());
                     return;
                 }
                 if window

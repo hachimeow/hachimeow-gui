@@ -11,6 +11,7 @@
 #   • macOS (macos-latest) → .dmg + .app, built `universal` (Intel + Apple Silicon)
 #
 # The motor driver resolves from crates.io, pinned by Cargo.lock.
+# The Raw CAN arm driver is checked out at a reviewed commit and staged as a sibling.
 # The shared proto remains a pinned source input: CI checks it out into `_proto` and sets
 # ROBOT_PROTO_DIR.
 #
@@ -37,6 +38,15 @@ jobs:
       app_version: ${{ steps.read.outputs.app_version }}
     steps:
       - uses: actions/checkout@v6
+      - name: Check out pinned Raw CAN arm driver
+        uses: actions/checkout@v6
+        with:
+          repository: hachimeow/hex-arm
+          ref: f64a5fff4cf89952cfb2349ee4f1d98becaf6a5a
+          path: _arm
+      - name: Place arm driver in the sibling layout
+        shell: bash
+        run: git clone --no-hardlinks _arm ../hex-arm
       - uses: dtolnay/rust-toolchain@stable
       - name: Read and validate the single application version
         id: read
@@ -76,6 +86,15 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v6
+      - name: Check out pinned Raw CAN arm driver
+        uses: actions/checkout@v6
+        with:
+          repository: hachimeow/hex-arm
+          ref: f64a5fff4cf89952cfb2349ee4f1d98becaf6a5a
+          path: _arm
+      - name: Place arm driver in the sibling layout
+        shell: bash
+        run: git clone --no-hardlinks _arm ../hex-arm
       - name: Check out shared proto (hex-robot-proto)
         uses: actions/checkout@v6
         with:
@@ -126,6 +145,15 @@ jobs:
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v6
+      - name: Check out pinned Raw CAN arm driver
+        uses: actions/checkout@v6
+        with:
+          repository: hachimeow/hex-arm
+          ref: f64a5fff4cf89952cfb2349ee4f1d98becaf6a5a
+          path: _arm
+      - name: Place arm driver in the sibling layout
+        shell: bash
+        run: git clone --no-hardlinks _arm ../hex-arm
 
       # Shared proto contract lives in a sibling repo. CI consumes only the
       # Pinned verified contract; build.rs compiles it via ROBOT_PROTO_DIR.

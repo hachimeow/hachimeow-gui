@@ -15,3 +15,6 @@ npm-debug.log*
 
 # Claude Code project-local state (worktrees, launch config, session scratch)
 /.claude/
+
+# CI checkout of the pinned Raw CAN arm driver
+/_arm/

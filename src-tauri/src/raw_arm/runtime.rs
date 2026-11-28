@@ -596,7 +596,7 @@ pub(super) async fn run(
             None => tokio::select! {
                 _ = timer.tick() => {
                     if mode == Mode::Recovery && axes.iter().map(|a| a.node_id).chain(tool.map(|_| TOOL)).all(|id| bus.node_status(id)
-                        .is_ok_and(|s| !s.connection.online || (s.lifecycle.is_ready() && s.logic == Some(MeowMotorLogic::Disabled)))) {
+                        .is_ok_and(|s| s.connection.online && s.lifecycle.is_ready() && s.logic == Some(MeowMotorLogic::Disabled))) {
                         active.store(false, Ordering::Release);
                         mode = Mode::Monitor;
                     }

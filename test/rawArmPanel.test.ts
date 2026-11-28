@@ -170,7 +170,7 @@ test("opening starts with source defaults, reconnect keeps edits, and a live ses
   await p.open();
   const expected = p.settings.prefs;
   assert.deepEqual(expected.installation.direction, [-1, -1, 1, 1, 1, 1]);
-  assert.deepEqual(expected.installation.offset, Array(6).fill(0));
+  assert.deepEqual(expected.installation.offset, [0, 0, Math.PI / 2, 0, 0, 0]);
   assert.deepEqual(expected.installation.factor, Array(6).fill(null));
   assert.deepEqual(expected.installation.max_torque_permille, Array(6).fill(null));
   assert.deepEqual(expected.gains, { kp: Array(6).fill(80), kd: Array(6).fill(15), damping: 0.01 });

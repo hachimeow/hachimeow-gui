@@ -354,7 +354,18 @@ async fn reread_one_axis_then_brake_and_release_during_delayed_gripper_readback(
             assert_eq!(&can.drives.lock().unwrap().mode[1..=6], &[4; AXES]);
         }
     }
-    tx.request(Command::Close).await.unwrap();
-    task.await.unwrap();
+    // Lost telemetry is not proof of Disabled. A failed enable on an offline
+    // group must stay in recovery and must not authorize closing the session.
     feedback_task.abort();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(tx
+        .request(|r| Command::Activate(Control::Hold, gains, r))
+        .await
+        .is_err());
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(status.borrow().mode, Mode::Recovery);
+    assert!(active.load(Ordering::Acquire));
+    assert!(tx.request(Command::Close).await.is_err());
+    // This is an in-memory network: abort only the test worker during cleanup.
+    task.abort();
 }

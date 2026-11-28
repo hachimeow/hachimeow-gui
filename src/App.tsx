@@ -94,10 +94,10 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    const subscription = listen("raw-arm-close-active", () => {
+    const subscription = listen("raw-arm-close-blocked", () => {
       setTool("rawArm");
-      message.info(lang === "zh" ? "机械臂仍在施加重力前馈。托住机械臂并手动失能后即可关闭窗口。" :
-        "The arm is providing gravity support. Support it and release the drives to close the window.");
+      message.info(lang === "zh" ? "请先完成当前操作；若机械臂已使能，托住并手动失能，再断开机械臂 CAN 会话后关闭窗口。" :
+        "Finish the current operation; support and release enabled drives, then disconnect the arm CAN session before closing the window.");
     }).catch(() => undefined);
     return () => { void subscription.then(unlisten => unlisten?.()); };
   }, [lang, message]);

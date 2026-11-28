@@ -78,6 +78,12 @@ impl RawArm {
         self.active.load(Ordering::Acquire)
     }
 
+    /// A queued enable can precede `active`; require disconnection before closing.
+    /// A busy workspace also covers CAN initialization before a session is installed.
+    pub(crate) fn blocks_window_close(&self) -> bool {
+        self.driving() || self.inner.try_lock().map_or(true, |w| w.session.is_some())
+    }
+
     async fn change_motion(
         &self,
         make: impl FnOnce(commands::Reply) -> Command,
@@ -410,4 +416,22 @@ pub(crate) async fn raw_arm_disconnect(state: State<'_, RawArm>) -> Result<(), S
         w.invalidate();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod close_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn close_is_blocked_during_initialization_before_any_drive_is_active() {
+        let arm = RawArm::default();
+        assert!(!arm.blocks_window_close());
+        let initializing = arm.inner.lock().await;
+        assert!(!arm.driving());
+        assert!(arm.blocks_window_close());
+        drop(initializing);
+        assert!(!arm.blocks_window_close());
+        arm.active.store(true, Ordering::Release);
+        assert!(arm.blocks_window_close());
+    }
 }
