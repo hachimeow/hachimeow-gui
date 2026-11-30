@@ -18,7 +18,7 @@ pub(super) async fn clear_errors(bus: Arc<dyn CanBus>, config: &BusConfig) -> Re
     clear_faulted_nodes(bus, config, &nodes).await
 }
 
-pub(super) async fn clear_faulted_nodes(
+async fn clear_faulted_nodes(
     bus: Arc<dyn CanBus>,
     config: &BusConfig,
     nodes: &[u8],
@@ -121,7 +121,7 @@ async fn needs_clear(bus: &dyn CanBus, node: u8, timeout: Duration) -> Result<bo
     Ok(faulted)
 }
 
-pub(super) fn is_clearable_fault(mode: u8, detail: u16) -> bool {
+fn is_clearable_fault(mode: u8, detail: u16) -> bool {
     matches!(mode, 0xA1..=0xA6 | 0xAF) || (mode == 0 && detail != 0)
 }
 
