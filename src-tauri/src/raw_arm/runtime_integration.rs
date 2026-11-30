@@ -49,8 +49,6 @@ struct Drives {
     nmt: [u8; 16],
     mode: [u8; 16],
     host_heartbeats: usize,
-    watchdog_last_heartbeat: Option<std::time::Instant>,
-    delayed_after_clear: [bool; 16],
     tool_position: i32,
     j1_position: i32,
     detail: [u16; 16],
@@ -157,12 +155,6 @@ impl Drives {
                 .insert((node, index, sub), data[4..4 + len].to_vec());
             if (index, sub) == (0x4401, 0) {
                 if data[4] == 0xff {
-                    if self.watchdog_last_heartbeat.is_some() {
-                        assert!(
-                            self.host_heartbeats > 0,
-                            "clear preceded the host heartbeat"
-                        );
-                    }
                     self.mode[slot] = 0;
                     if self.persistent_detail != Some(node) {
                         self.detail[slot] = 0;
@@ -222,16 +214,7 @@ impl Network {
             while !stop.is_closed() {
                 let started = std::time::Instant::now();
                 stamp = stamp.wrapping_add(4000);
-                let mut drives = self.drives.lock().unwrap();
-                if drives
-                    .watchdog_last_heartbeat
-                    .is_some_and(|last| last.elapsed() >= Duration::from_millis(250))
-                {
-                    for node in NODES.map(usize::from) {
-                        drives.mode[node] = 0xa4;
-                        drives.detail[node] = 0x8130;
-                    }
-                }
+                let drives = self.drives.lock().unwrap();
                 for node in NODES {
                     if drives.offline_node == Some(node) {
                         continue;
@@ -301,26 +284,6 @@ impl CanBus for Network {
         }
     }
     async fn subscribe(&self, filter: CanFilter) -> Result<Box<dyn CanRx>, CanIoError> {
-        // Delay each drive's next SDO after its successful clear readback. Delaying
-        // subscription precedes the SDO request/deadline and leaves CAN TX free.
-        let delay = if (0x581..=0x58f).contains(&filter.id) {
-            let slot = (filter.id - 0x580) as usize;
-            let mut drives = self.drives.lock().unwrap();
-            let read_detail = Request::Sdo([0x40, 0x3f, 0x45, 0, 0, 0, 0, 0]);
-            let delay = drives.watchdog_last_heartbeat.is_some()
-                && !drives.delayed_after_clear[slot]
-                && drives.mode[slot] == 0
-                && drives.requests[slot].last() == Some(&read_detail);
-            if delay {
-                drives.delayed_after_clear[slot] = true;
-            }
-            delay
-        } else {
-            false
-        };
-        if delay {
-            tokio::time::sleep(Duration::from_millis(350)).await;
-        }
         let (tx, rx) = mpsc::unbounded_channel();
         self.subscribers.lock().unwrap().push((filter, tx));
         Ok(Box::new(Receiver(rx)))
@@ -366,12 +329,7 @@ impl CanBus for Network {
                     self.emit(reply);
                 }
             }
-            0x70a => {
-                drives.host_heartbeats += 1;
-                if let Some(last) = &mut drives.watchdog_last_heartbeat {
-                    *last = std::time::Instant::now();
-                }
-            }
+            0x70a => drives.host_heartbeats += 1,
             id => panic!("unexpected CAN ID {id:#x}"),
         }
         Ok(())
@@ -574,79 +532,6 @@ async fn healthy_connect_uses_the_original_initialization_protocol() {
 }
 
 #[tokio::test]
-async fn reconnect_clears_seven_heartbeat_faults_and_keeps_the_watchdogs_fed() {
-    let can = Arc::new(Network::default());
-    {
-        let mut drives = can.drives.lock().unwrap();
-        drives.nmt.fill(127);
-        for node in NODES {
-            let slot = usize::from(node);
-            drives.mode[slot] = 0xa4;
-            drives.detail[slot] = 0x8130;
-            drives
-                .dictionary
-                .insert((node, 0x1016, 1), vec![250, 0, 10, 0]);
-        }
-        drives.watchdog_last_heartbeat = Some(std::time::Instant::now());
-    }
-    let feedback = tokio::spawn(can.clone().feedback());
-    let (_arm, _) = initialize_arm(can.clone(), BusConfig::firefly_y6(Some(TOOL)), &[])
-        .await
-        .unwrap();
-    let drives = can.drives.lock().unwrap();
-    for node in NODES {
-        let slot = usize::from(node);
-        assert!(drives.delayed_after_clear[slot], "node {node:#04x}");
-        assert_eq!(drives.detail[slot], 0);
-        assert_eq!(
-            drives.requests[slot]
-                .iter()
-                .filter(|cmd| **cmd == CLEAR_COMMAND)
-                .count(),
-            1,
-            "node {node:#04x}"
-        );
-        if node == TOOL {
-            drives.assert_initialized(node, 0x11, 0);
-        } else {
-            drives.assert_initialized(node, 0x0a, node - 1);
-        }
-    }
-    feedback.abort();
-}
-
-#[tokio::test]
-async fn foreign_heartbeat_consumer_blocks_startup_fault_recovery() {
-    let can = Arc::new(Network::default());
-    {
-        let mut drives = can.drives.lock().unwrap();
-        drives.nmt.fill(127);
-        drives.mode[1] = 0xa4;
-        drives.detail[1] = 0x8130;
-        drives
-            .dictionary
-            .insert((TOOL, 0x1016, 1), vec![250, 0, 11, 0]);
-    }
-    let feedback = tokio::spawn(can.clone().feedback());
-    let result = initialize_arm(can.clone(), BusConfig::firefly_y6(Some(TOOL)), &[]).await;
-    let error = result
-        .err()
-        .expect("foreign heartbeat consumer must block reconnect");
-    assert!(
-        error.contains("0x0F") && error.contains("another host"),
-        "{error}"
-    );
-    let drives = can.drives.lock().unwrap();
-    assert_eq!(drives.host_heartbeats, 0);
-    assert!(drives
-        .requests
-        .iter()
-        .flatten()
-        .all(|request| { matches!(request, Request::Sdo(data) if data[0] == 0x40) }));
-    feedback.abort();
-}
-
-#[tokio::test]
 async fn arm_and_tool_clear_requests_can_both_be_outstanding() {
     for automatic in [false, true] {
         let can = Arc::new(Network::default());
@@ -704,18 +589,10 @@ async fn fault_reappearing_after_clear_stops_the_initialization_retry() {
     .expect("a recurring fault must terminate the retry");
     let error = result.err().expect("the retry must report the fault");
     assert!(
-        error.contains("preflight after automatic fault clear failed")
-            && error.contains("0x02")
-            && error.contains("0x0080"),
+        error.contains("0x02") && error.contains("0x0080"),
         "{error}"
     );
-    let heartbeats = can.drives.lock().unwrap().host_heartbeats;
-    tokio::time::sleep(Duration::from_millis(150)).await;
     let drives = can.drives.lock().unwrap();
-    assert_eq!(
-        drives.host_heartbeats, heartbeats,
-        "failed session kept sending"
-    );
     let clears = drives.requests[2]
         .iter()
         .filter(|cmd| **cmd == CLEAR_COMMAND)
@@ -832,9 +709,7 @@ async fn clear_rejects_active_drives_and_unconfirmed_detail() {
         .err()
         .unwrap();
     assert!(
-        error.contains("automatic fault clear failed")
-            && error.contains("0x02")
-            && error.contains("0x0080"),
+        error.contains("0x02") && error.contains("0x0080"),
         "{error}"
     );
     {

@@ -250,6 +250,38 @@ pub(crate) async fn raw_arm_clear_errors(
         .map_err(|e| format!("{e:#}"))
 }
 
+// hex-arm's batch error retains the node ID but formats its per-node causes as text.
+// Only the preflight mode/detail diagnostic is eligible for fault recovery.
+fn preflight_fault_nodes(error: &hex_arm::Error) -> Option<Vec<u8>> {
+    let hex_arm::Error::Batch(failures) = error else {
+        return None;
+    };
+    if failures.is_empty() {
+        return None;
+    }
+    failures
+        .iter()
+        .map(|&(node, ref reason)| {
+            let prefix = format!(
+                "CAN node 0x{node:02X}: configuration requires an idle drive, observed mode 0x"
+            );
+            let (mode, detail) = reason.strip_prefix(&prefix)?.split_once(", error 0x")?;
+            if mode.len() != 2
+                || detail.len() != 4
+                || !mode
+                    .bytes()
+                    .chain(detail.bytes())
+                    .all(|b| b.is_ascii_hexdigit())
+            {
+                return None;
+            }
+            let mode = u8::from_str_radix(mode, 16).ok()?;
+            let detail = u16::from_str_radix(detail, 16).ok()?;
+            clear_errors::is_clearable_fault(mode, detail).then_some(node)
+        })
+        .collect()
+}
+
 async fn initialize_arm(
     bus: Arc<dyn CanBus>,
     config: BusConfig,
@@ -259,11 +291,21 @@ async fn initialize_arm(
     // OUT endpoint. Let one worker finish each write independently so the tick
     // and the host heartbeat can use the endpoint as soon as it is free.
     let bus = backend::protect_feature_bus(bus);
-    let mut arm = ArmBus::new_with_arm_torque_limits(bus.clone(), config, torque_limits)
-        .map_err(|e| e.to_string())?;
-    arm.initialize_with_fault_recovery()
-        .await
-        .map_err(|e| e.to_string())?;
+    let open_arm = || {
+        ArmBus::new_with_arm_torque_limits(bus.clone(), config.clone(), torque_limits)
+            .map_err(|e| e.to_string())
+    };
+    let mut arm = open_arm()?;
+    if let Err(error) = arm.initialize().await {
+        let nodes = preflight_fault_nodes(&error).ok_or_else(|| error.to_string())?;
+        // Hand host heartbeat ownership to the recovery manager on this same CAN lease.
+        drop(arm);
+        clear_errors::clear_faulted_nodes(bus.clone(), &config, &nodes)
+            .await
+            .map_err(|e| format!("{e:#}"))?;
+        arm = open_arm()?;
+        arm.initialize().await.map_err(|e| e.to_string())?;
+    }
     Ok((arm, bus))
 }
 
@@ -574,6 +616,27 @@ pub(crate) async fn raw_arm_disconnect(state: State<'_, RawArm>) -> Result<(), S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_exact_preflight_faults_are_recoverable() {
+        let fault =
+            "CAN node 0x02: configuration requires an idle drive, observed mode 0xA1, error 0x0001";
+        assert_eq!(
+            preflight_fault_nodes(&hex_arm::Error::Batch(vec![(2, fault.into())])),
+            Some(vec![2])
+        );
+        for reason in [
+            fault.replace("node 0x02", "node 0x03"),
+            fault.replace("0xA1", "0xFF"),
+            fault.replace("0xA1", "0x+1"),
+            format!("{fault} (during PDO configuration)"),
+        ] {
+            assert_eq!(
+                preflight_fault_nodes(&hex_arm::Error::Batch(vec![(2, reason)])),
+                None
+            );
+        }
+    }
 
     #[tokio::test]
     async fn close_is_blocked_during_initialization_before_any_drive_is_active() {
