@@ -270,8 +270,8 @@ pub(super) fn plan(
     id: u64,
 ) -> anyhow::Result<Preview> {
     let limits = limits.axes()?;
-    let trajectory = match target {
-        Target::Joints { q } => model.plan_joints(&start, &q, &limits)?,
+    let goal = match target {
+        Target::Joints { q } => q.to_vec(),
         Target::Tcp { xyz, rpy } => {
             let target = if let Some([r, p, y]) = rpy {
                 CartesianTarget::Pose(Isometry3::from_parts(
@@ -281,25 +281,30 @@ pub(super) fn plan(
             } else {
                 CartesianTarget::Position(Point3::from(xyz))
             };
-            model.plan_to(&start, target, &limits, IkOptions::default())?
+            model.inverse(target, &start.position, IkOptions::default())?
         }
     };
+    let trajectory = model.plan_joints(&start, &goal, &limits)?;
     let duration = trajectory.duration_s();
     let steps = (duration * 40.0).ceil().clamp(2., 240.) as usize;
     let mut joints = Vec::with_capacity(steps + 1);
     let mut path = Vec::with_capacity(steps + 1);
-    for i in 0..=steps {
+    for i in 0..steps {
         let q = trajectory
             .sample(duration * (i as f64 / steps as f64))?
             .position;
         path.push(model.tcp_pose(&q)?.translation.vector.into());
         joints.push(q);
     }
-    let goal = joints[steps].clone();
+    // The final polynomial sample can round past a joint limit. A live replan
+    // or execution must use the exact goal already accepted by the planner.
+    let tcp = pose(model, &goal)?;
+    joints.push(goal.clone());
+    path.push(tcp.xyz);
     Ok(Preview {
         id,
         duration,
-        tcp: pose(model, &goal)?,
+        tcp,
         goal,
         joints,
         path,
@@ -520,6 +525,30 @@ mod tests {
         let (actual, blocked) = feedback_poses(&model, &outside).unwrap();
         assert_eq!(actual.xyz, pose(&model, &outside).unwrap().xyz);
         assert!(blocked.start(&rest, &rest).unwrap_err().contains("joint_2"));
+    }
+
+    #[test]
+    fn preview_retains_exact_storage_goal_for_live_replanning() {
+        let (model, _) = load(&product("firefly_y6"), Some(&product("gr80"))).unwrap();
+        let start = JointState::at_rest(&[0., -1.39, 0.12, -0.66, 0., 0.]);
+        let preview = plan(
+            &model,
+            start.clone(),
+            Target::Joints { q: PARK_POSITION },
+            limits(),
+            1,
+        )
+        .unwrap();
+        assert_eq!(preview.goal, PARK_POSITION);
+        assert_eq!(preview.joints.last(), Some(&preview.goal));
+        assert_eq!(preview.path.last(), Some(&preview.tcp.xyz));
+        model
+            .plan_joints(&start, &preview.goal, &limits().axes().unwrap())
+            .unwrap();
+
+        let mut outside = PARK_POSITION;
+        outside[1] = -1.5700000000000005;
+        assert!(plan(&model, start, Target::Joints { q: outside }, limits(), 2).is_err());
     }
 
     #[test]

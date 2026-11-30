@@ -286,7 +286,11 @@ async fn initialize_arm(
     bus: Arc<dyn CanBus>,
     config: BusConfig,
     torque_limits: &[(u8, u16)],
-) -> Result<ArmBus, String> {
+) -> Result<(ArmBus, Arc<dyn CanBus>), String> {
+    // A servo tick can suspend a gripper SDO while its gs_usb write owns the
+    // OUT endpoint. Let one worker finish each write independently so the tick
+    // and the host heartbeat can use the endpoint as soon as it is free.
+    let bus = backend::protect_feature_bus(bus);
     let open_arm = || {
         ArmBus::new_with_arm_torque_limits(bus.clone(), config.clone(), torque_limits)
             .map_err(|e| e.to_string())
@@ -302,7 +306,7 @@ async fn initialize_arm(
         arm = open_arm()?;
         arm.initialize().await.map_err(|e| e.to_string())?;
     }
-    Ok(arm)
+    Ok((arm, bus))
 }
 
 #[tauri::command]
@@ -329,7 +333,8 @@ pub(crate) async fn raw_arm_connect(
         .clone()
         .zip(config.tool.and_then(|t| t.encoder));
     let bus = open_arm_bus(&gate, &iface, data_bitrate).await?;
-    let arm = initialize_arm(bus, config, &torque_limits).await?;
+    let timer_resolution = crate::timer_resolution::TimerResolution::acquire();
+    let (arm, transport) = initialize_arm(bus, config, &torque_limits).await?;
     let (axes, factory) = installation.axes(&arm, &model);
     let (tx, rx) = commands::channel();
     let goal_tolerance = goal_tolerance.unwrap_or_default();
@@ -342,15 +347,19 @@ pub(crate) async fn raw_arm_connect(
         gains,
         limits,
     ));
-    let task = tokio::spawn(runtime::run(
-        arm,
-        model,
-        axes,
-        installation.factor,
-        tool,
-        rx,
-        publisher,
-    ));
+    let task = tokio::spawn(async move {
+        let _timer_resolution = timer_resolution;
+        runtime::run(
+            (arm, transport),
+            model,
+            axes,
+            installation.factor,
+            tool,
+            rx,
+            publisher,
+        )
+        .await
+    });
     let connection = Connection {
         iface,
         data_bitrate,

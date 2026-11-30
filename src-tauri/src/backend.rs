@@ -160,9 +160,8 @@ impl CanBus for ProtectedCanBus {
     }
 }
 
-/// Add the cancellation-safe send boundary for SmartKnob and auxiliary-motor
-/// sessions only. The v1.4 connection, Analyzer, DFU, Lift, and legacy motor
-/// paths deliberately keep using the undecorated transport returned below.
+/// Give Raw CAN arm, SmartKnob and auxiliary-motor sessions an independent
+/// worker that drives each submitted transfer to completion.
 pub(crate) fn protect_feature_bus(inner: Arc<dyn CanBus>) -> Arc<dyn CanBus> {
     ProtectedCanBus::new(inner, SEND_TIMEOUT)
 }

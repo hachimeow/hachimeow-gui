@@ -1,11 +1,81 @@
 use super::model::{ToolInfo, ToolKind};
+use anyhow::Context;
+use can_transport::CanBus;
 use hex_arm::hardware::{
-    Gr80Limits, Gr80Target, GripperLimits, GripperTarget, MeowMotorLogic, Servo, ToolEncoder,
+    ArmBus, Gr80Limits, Gr80Target, GripperLimits, GripperTarget, MeowMotorLogic, Servo,
+    ToolEncoder,
 };
 use hex_arm::JointSpec;
-use hex_motor::meow_motor::{MeowMotorMode, MeowProfileLimits, SignedQ8_24};
+use hex_motor::{
+    canopen::sdo,
+    meow_motor::{
+        build_disable_sdo_write, MeowMotorManagerOptions, MeowMotorMode, MeowProfileLimits,
+        SignedQ8_24,
+    },
+    types::MotorIdentity,
+};
 use serde::{Deserialize, Serialize};
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
+
+pub(super) struct GripperSdo {
+    bus: Arc<dyn CanBus>,
+    identity: MotorIdentity,
+}
+
+impl GripperSdo {
+    pub(super) fn from_session(bus: Arc<dyn CanBus>, arm: &ArmBus, node: u8) -> Option<Self> {
+        let identity = arm
+            .inventory()
+            .into_iter()
+            .find(|drive| drive.node_id == node)?
+            .identity?;
+        Some(Self { bus, identity })
+    }
+
+    /// Disable without servicing the arm's superseded trajectory while its brake
+    /// is waiting for joint feedback. The caller continues to service that brake.
+    pub(super) async fn disable_without_position(&self) -> anyhow::Result<()> {
+        let expected = &self.identity;
+        let node = expected.node_id;
+        let bus = self.bus.as_ref();
+        let options = MeowMotorManagerOptions::default();
+        let timeout = Some(options.sdo_timeout);
+        let write = build_disable_sdo_write();
+        // Observe the driver's minimum interval between 0x4401 rewrites.
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let actual = crate::authenticity::read_identity(&self.bus, node)
+            .await
+            .map_err(anyhow::Error::msg)
+            .with_context(|| format!("node 0x{node:02X}: read gripper identity"))?;
+        anyhow::ensure!(
+            actual.vendor_id == expected.vendor_id
+                && actual.product_code == expected.product_code
+                && actual.revision_number == expected.revision_number
+                && actual.serial_number == expected.serial_number,
+            "node 0x{node:02X}: gripper identity changed"
+        );
+        sdo::download(bus, node, write.index, write.subindex, &write.data, timeout)
+            .await
+            .with_context(|| format!("node 0x{node:02X}: send gripper disable"))?;
+        tokio::time::timeout(options.mode_confirm_timeout, async {
+            loop {
+                let mode = sdo::upload_u8(bus, node, 0x4402, 0, timeout)
+                    .await
+                    .with_context(|| format!("node 0x{node:02X}: read gripper mode"))?;
+                if mode == 0 {
+                    return Ok(());
+                }
+                anyhow::ensure!(
+                    !matches!(mode, 0xA1..=0xA6 | 0xAF),
+                    "node 0x{node:02X}: gripper remains in fault mode 0x{mode:02X}"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .with_context(|| format!("node 0x{node:02X}: gripper disable was not confirmed"))?
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]

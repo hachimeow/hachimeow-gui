@@ -39,6 +39,7 @@ mod smartknob;
 mod state;
 mod stm32_can_dfu;
 mod stm32_can_profiles;
+mod timer_resolution;
 mod torque_calibration;
 mod unified_smartknob;
 mod zenoh_arm;
