@@ -24,6 +24,24 @@ enum Request {
     HostPdo(u32, Vec<u8>),
 }
 
+impl Request {
+    fn j1_position_target(&self) -> Option<u16> {
+        match self {
+            Self::HostPdo(0x18a, data) => Some(u16::from_le_bytes([data[6], data[7]])),
+            _ => None,
+        }
+    }
+}
+
+fn encode_j1_position(revolutions: f32) -> u16 {
+    let target = hex_motor::meow_motor::CompressedMitTarget {
+        position: revolutions,
+        ..hex_motor::meow_motor::CompressedMitTarget::ZERO
+    }
+    .to_le_bytes(&BusConfig::firefly_y6(None).mapping);
+    u16::from_le_bytes([target[6], target[7]])
+}
+
 const CLEAR_COMMAND: Request = Request::Sdo([0x2f, 0x01, 0x44, 0, 0xff, 0, 0, 0]);
 
 #[derive(Default)]
@@ -38,6 +56,7 @@ struct Drives {
     relatch_after_readback: Option<u8>,
     unsupported_product: Option<u8>,
     offline_node: Option<u8>,
+    pause_tpdo1: Option<u8>,
     dictionary: HashMap<(u8, u16, u8), Vec<u8>>,
     requests: [Vec<Request>; 16],
     hold_clear_replies: Option<mpsc::UnboundedSender<CanFrame>>,
@@ -79,6 +98,7 @@ impl Drives {
         reply[1..4].copy_from_slice(&data[1..4]);
         if data[0] == 0x40 {
             let value = match (index, sub) {
+                (0x1018, 0) => vec![4],
                 (0x1018, 1) => VENDOR_ID.to_le_bytes().to_vec(),
                 (0x1018, 2) if self.unsupported_product == Some(node) => vec![0; 4],
                 (0x1018, 2) => PRODUCT_CODE_4310.to_le_bytes().to_vec(),
@@ -166,6 +186,14 @@ impl Drives {
 struct Network {
     drives: Mutex<Drives>,
     subscribers: Mutex<Vec<(CanFilter, mpsc::UnboundedSender<CanFrame>)>>,
+    usb_out: Option<UsbOut>,
+}
+
+#[derive(Default)]
+struct UsbOut {
+    writer: tokio::sync::Mutex<()>,
+    // The next gripper target read holds the USB endpoint until the test completes it.
+    delay_target_read: Mutex<Option<oneshot::Sender<oneshot::Sender<()>>>>,
 }
 
 impl Network {
@@ -176,39 +204,58 @@ impl Network {
     }
 
     async fn feedback(self: Arc<Self>) {
-        let mut timer = interval(PERIOD);
-        let mut stamp = 0u16;
-        loop {
-            timer.tick().await;
-            stamp = stamp.wrapping_add(4000);
-            let drives = self.drives.lock().unwrap();
-            for node in NODES {
-                if drives.offline_node == Some(node) {
-                    continue;
-                }
-                let slot = usize::from(node);
-                let id = u16::from(node);
-                self.emit(CanFrame::new_data(0x700 + id, &[drives.nmt[slot]]).unwrap());
-                if drives.nmt[slot] == 5 {
-                    let mut position = [0; 8];
-                    if node == TOOL {
-                        position[..4].copy_from_slice(&drives.tool_position.to_le_bytes());
-                    } else if node == 1 {
-                        position[..4].copy_from_slice(&drives.j1_position.to_le_bytes());
+        // A physical drive samples independently of the host runtime. Aborting
+        // the outer task drops the receiver so the simulated drive also stops.
+        let (stop, lifetime) = oneshot::channel::<()>();
+        tokio::task::spawn_blocking(move || {
+            let _timer_resolution = crate::timer_resolution::TimerResolution::acquire();
+            let mut stamp = 0u16;
+            let mut cycle = 0u32;
+            while !stop.is_closed() {
+                let started = std::time::Instant::now();
+                stamp = stamp.wrapping_add(4000);
+                let drives = self.drives.lock().unwrap();
+                for node in NODES {
+                    if drives.offline_node == Some(node) {
+                        continue;
                     }
-                    position[4..6].copy_from_slice(&stamp.to_le_bytes());
-                    self.emit(CanFrame::new_fd(0x180 + id, &position, true).unwrap());
-                    self.emit(
-                        CanFrame::new_fd(
-                            0x280 + id,
-                            &[drives.mode[slot], 0, 0, 30, 0, 30, 0],
-                            true,
-                        )
-                        .unwrap(),
-                    );
+                    let slot = usize::from(node);
+                    let id = u16::from(node);
+                    if cycle % 12 == 0 {
+                        self.emit(CanFrame::new_data(0x700 + id, &[drives.nmt[slot]]).unwrap());
+                    }
+                    if drives.nmt[slot] == 5 {
+                        let mut position = [0; 8];
+                        if node == TOOL {
+                            position[..4].copy_from_slice(&drives.tool_position.to_le_bytes());
+                        } else if node == 1 {
+                            position[..4].copy_from_slice(&drives.j1_position.to_le_bytes());
+                        }
+                        position[4..6].copy_from_slice(&stamp.to_le_bytes());
+                        if drives.pause_tpdo1 != Some(node) {
+                            self.emit(CanFrame::new_fd(0x180 + id, &position, true).unwrap());
+                        }
+                        // The commissioned status PDO has its own 20 ms timer.
+                        if cycle % 5 == 0 {
+                            self.emit(
+                                CanFrame::new_fd(
+                                    0x280 + id,
+                                    &[drives.mode[slot], 0, 0, 30, 0, 30, 0],
+                                    true,
+                                )
+                                .unwrap(),
+                            );
+                        }
+                    }
                 }
+                drop(drives);
+                cycle = cycle.wrapping_add(1);
+                std::thread::sleep(PERIOD.saturating_sub(started.elapsed()));
             }
-        }
+        })
+        .await
+        .unwrap();
+        drop(lifetime);
     }
 }
 
@@ -243,6 +290,22 @@ impl CanBus for Network {
     }
     async fn send(&self, frame: CanFrame) -> Result<(), CanIoError> {
         let data = frame.data();
+        let _endpoint = if let Some(out) = &self.usb_out {
+            let guard = out.writer.lock().await;
+            if frame.id().raw() == 0x600 + u32::from(TOOL)
+                && data.starts_with(&[0x40, 0x7a, 0x45, 0])
+            {
+                let pending = out.delay_target_read.lock().unwrap().take();
+                if let Some(pending) = pending {
+                    let (complete, completion) = oneshot::channel();
+                    pending.send(complete).unwrap();
+                    completion.await.unwrap();
+                }
+            }
+            Some(guard)
+        } else {
+            None
+        };
         let mut drives = self.drives.lock().unwrap();
         match frame.id().raw() {
             0 => {
@@ -288,7 +351,7 @@ fn product(name: &str) -> String {
     .unwrap()
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn gr80_feedback_and_commands_follow_negative_motor_turns_when_opening() {
     let can = Arc::new(Network::default());
     let open = -0.266;
@@ -364,7 +427,7 @@ async fn gr80_feedback_and_commands_follow_negative_motor_turns_when_opening() {
     feedback_task.abort();
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn gr80_float_accepts_feedback_at_both_tolerance_limits() {
     for (endpoint, direction) in [(-0.266, -1.), (0., 1.)] {
         let boundary = endpoint + direction * 0.005;
@@ -659,15 +722,16 @@ async fn clear_rejects_active_drives_and_unconfirmed_detail() {
     feedback.abort();
 }
 
-async fn start_gp80_session(
+async fn start_gripper_session(
     can: &Arc<Network>,
+    tool_product: &str,
 ) -> (
     Installation,
     commands::Sender,
     watch::Receiver<Status>,
     tokio::task::JoinHandle<()>,
 ) {
-    let (model, info) = model::load(&product("firefly_y6"), Some(&product("gp80"))).unwrap();
+    let (model, info) = model::load(&product("firefly_y6"), Some(&product(tool_product))).unwrap();
     let installation = Installation {
         direction: [1; AXES],
         offset: info.home,
@@ -678,9 +742,10 @@ async fn start_gp80_session(
         jaw_rad_per_rev: 1.,
         jaw_offset_rad: 0.,
     };
-    let config = installation.bus_config(Some(ToolKind::Gp80)).unwrap();
-    let tool = (info.tool.unwrap(), config.tool.unwrap().encoder.unwrap());
-    let arm = initialize_arm(can.clone(), config, &[]).await.unwrap();
+    let tool = info.tool.unwrap();
+    let config = installation.bus_config(Some(tool.kind)).unwrap();
+    let tool = (tool, config.tool.unwrap().encoder.unwrap());
+    let (arm, transport) = initialize_arm(can.clone(), config, &[]).await.unwrap();
     {
         let drives = can.drives.lock().unwrap();
         for node in 1..=6 {
@@ -699,7 +764,7 @@ async fn start_gp80_session(
         None,
     ));
     let task = tokio::spawn(run(
-        arm,
+        (arm, transport),
         model,
         axes,
         installation.factor,
@@ -710,22 +775,16 @@ async fn start_gp80_session(
     (installation, tx, status, task)
 }
 
-#[tokio::test]
-async fn park_from_monitor_commands_zero_gripper_and_holds_the_storage_pose() {
+async fn parking_workspace(
+    can: &Arc<Network>,
+    tool_product: &str,
+) -> (crate::raw_arm::RawArm, watch::Receiver<Status>) {
     use crate::raw_arm::{Connection, RawArm, Session, Workspace};
 
-    let can = Arc::new(Network::default());
-    {
-        let mut drives = can.drives.lock().unwrap();
-        drives.nmt.fill(127);
-        drives.j1_position = SignedQ8_24::from_revolutions(0.005).unwrap().raw();
-        drives.tool_position = SignedQ8_24::from_revolutions(0.25).unwrap().raw();
-    }
-    let feedback = tokio::spawn(can.clone().feedback());
-    let (installation, tx, mut status, task) = start_gp80_session(&can).await;
     let arm_xml = product("firefly_y6");
-    let tool_xml = product("gp80");
+    let tool_xml = product(tool_product);
     let (model, info) = model::load(&arm_xml, Some(&tool_xml)).unwrap();
+    let (installation, tx, mut status, task) = start_gripper_session(can, tool_product).await;
     let connection = Connection {
         iface: "mock".into(),
         data_bitrate: 5_000_000,
@@ -758,6 +817,20 @@ async fn park_from_monitor_commands_zero_gripper_and_holds_the_storage_pose() {
     .await
     .unwrap()
     .unwrap();
+    (state, status)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn park_from_monitor_commands_zero_gripper_and_holds_the_storage_pose() {
+    let can = Arc::new(Network::default());
+    {
+        let mut drives = can.drives.lock().unwrap();
+        drives.nmt.fill(127);
+        drives.j1_position = SignedQ8_24::from_revolutions(0.005).unwrap().raw();
+        drives.tool_position = SignedQ8_24::from_revolutions(0.25).unwrap().raw();
+    }
+    let feedback = tokio::spawn(can.clone().feedback());
+    let (state, mut status) = parking_workspace(&can, "gp80").await;
     let limits = serde_json::from_str(r#"{"velocity":0.5,"acceleration":1,"jerk":4}"#).unwrap();
     let gains = Gains {
         kp: [1.; AXES],
@@ -788,7 +861,7 @@ async fn park_from_monitor_commands_zero_gripper_and_holds_the_storage_pose() {
         drives.j1_position = 0;
         drives.tool_position = 0;
     }
-    tokio::time::timeout(
+    let arrived = tokio::time::timeout(
         Duration::from_secs(2),
         status.wait_for(|s| {
             s.mode == Mode::Hold
@@ -800,8 +873,13 @@ async fn park_from_monitor_commands_zero_gripper_and_holds_the_storage_pose() {
         }),
     )
     .await
-    .unwrap()
-    .unwrap();
+    .is_ok_and(|result| result.is_ok());
+    let snapshot = status.borrow().clone();
+    assert!(
+        arrived,
+        "Parking status: {}",
+        serde_json::to_string(&snapshot).unwrap()
+    );
     assert_eq!(can.drives.lock().unwrap().mode[1..=6], [4; AXES]);
 
     // An arm already at the storage pose must still receive the gripper command.
@@ -829,13 +907,446 @@ async fn park_from_monitor_commands_zero_gripper_and_holds_the_storage_pose() {
     feedback.abort();
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gr80_park_from_hold_keeps_sending_after_a_pending_usb_write() {
+    let can = Arc::new(Network {
+        usb_out: Some(UsbOut::default()),
+        ..Network::default()
+    });
+    {
+        let mut drives = can.drives.lock().unwrap();
+        drives.nmt.fill(127);
+        drives.j1_position = SignedQ8_24::from_revolutions(0.005).unwrap().raw();
+    }
+    let feedback = tokio::spawn(can.clone().feedback());
+    let (state, mut status) = parking_workspace(&can, "gr80").await;
+    let gains = Gains {
+        kp: [1.; AXES],
+        kd: [0.; AXES],
+        damping: 0.1,
+    };
+    state
+        .change_motion(|r| Command::Activate(Control::Hold, gains, r))
+        .await
+        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        status.wait_for(|s| s.mode == Mode::Hold && s.feedback.is_some()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    let (pending, submitted) = oneshot::channel();
+    *can.usb_out
+        .as_ref()
+        .unwrap()
+        .delay_target_read
+        .lock()
+        .unwrap() = Some(pending);
+    let limits = serde_json::from_str(r#"{"velocity":0.5,"acceleration":1,"jerk":4}"#).unwrap();
+    let gripper = serde_json::from_str(
+        r#"{"kind":"gr80","speed":0.3,"acceleration":0.6,"max_torque_permille":120}"#,
+    )
+    .unwrap();
+    let park = state.park(limits, gains, Some(gripper));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let (result, ()) = tokio::join!(park, async {
+            let complete = submitted.await.unwrap();
+            let heartbeats = can.drives.lock().unwrap().host_heartbeats;
+            tokio::time::timeout(Duration::from_millis(250), async {
+                // A servo tick falls inside this USB transfer. The host must
+                // resume sending before the motor's heartbeat watchdog expires.
+                tokio::time::sleep(PERIOD * 5).await;
+                complete.send(()).unwrap();
+                while can.drives.lock().unwrap().host_heartbeats == heartbeats {
+                    tokio::time::sleep(PERIOD).await;
+                }
+            })
+            .await
+            .expect("the gripper USB transfer blocked the host heartbeat");
+        });
+        result.unwrap();
+    })
+    .await
+    .expect("a servo tick must not deadlock a pending gripper USB transfer");
+    let session = state.inner.into_inner().session.unwrap();
+    session.tx.close();
+    session.task.await.unwrap();
+    feedback.abort();
+}
+
+async fn park_gr80_partway(
+    can: &Arc<Network>,
+    limits: Limits,
+    midway_rev: f64,
+) -> (
+    crate::raw_arm::RawArm,
+    watch::Receiver<Status>,
+    tokio::task::JoinHandle<()>,
+) {
+    {
+        let mut drives = can.drives.lock().unwrap();
+        drives.nmt.fill(127);
+        drives.j1_position = SignedQ8_24::from_revolutions(0.08).unwrap().raw();
+    }
+    let source = tokio::spawn(can.clone().feedback());
+    let (state, mut status) = parking_workspace(can, "gr80").await;
+    let gains = Gains {
+        kp: [1.; AXES],
+        kd: [0.; AXES],
+        damping: 0.1,
+    };
+    let gripper = serde_json::from_str(
+        r#"{"kind":"gr80","speed":0.3,"acceleration":0.6,"max_torque_permille":120}"#,
+    )
+    .unwrap();
+    state.park(limits, gains, Some(gripper)).await.unwrap();
+    // The simulated J1 has travelled partway towards the storage position (zero).
+    let midway = SignedQ8_24::from_revolutions(midway_rev).unwrap();
+    let midway_q = TAU * midway.to_revolutions();
+    can.drives.lock().unwrap().j1_position = midway.raw();
+    let timeout = Duration::from_secs(2);
+    tokio::time::timeout(
+        timeout,
+        status.wait_for(|s| {
+            s.feedback
+                .as_ref()
+                .is_some_and(|f| f.moving && (f.q[0] - midway_q).abs() < 1e-8)
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    (state, status, source)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gr80_park_latches_one_axis_feedback_loss_and_holds_until_a_new_move() {
+    assert_parking_stops_after_feedback_loss(2).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gr80_park_stays_stopped_after_prolonged_tool_feedback_loss() {
+    assert_parking_stops_after_feedback_loss(TOOL).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gripper_disable_succeeds_while_the_arm_brake_waits_for_position() {
+    let can = Arc::new(Network::default());
+    let limits = serde_json::from_str(r#"{"velocity":0.1,"acceleration":1,"jerk":4}"#).unwrap();
+    let (state, mut status, source) = park_gr80_partway(&can, limits, 0.04).await;
+    let midway_q = status.borrow().feedback.as_ref().unwrap().q[0];
+    can.drives.lock().unwrap().pause_tpdo1 = Some(TOOL);
+    let reason = tokio::time::timeout(
+        Duration::from_secs(2),
+        status.wait_for(|s| s.motion_interruption.is_some()),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .motion_interruption
+    .clone()
+    .unwrap();
+    let (arm_requests, tool_requests) = {
+        let mut drives = can.drives.lock().unwrap();
+        drives.unsupported_product = Some(TOOL);
+        assert_eq!(
+            drives.mode[usize::from(TOOL)],
+            MeowMotorMode::ProfilePosition.command_code()
+        );
+        (
+            drives.requests[0].len(),
+            drives.requests[usize::from(TOOL)].len(),
+        )
+    };
+    let error = tokio::time::timeout(
+        Duration::from_secs(2),
+        state.change_motion(Command::DisableGripper),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(error.contains("gripper identity changed"), "{error}");
+    {
+        let mut drives = can.drives.lock().unwrap();
+        assert!(drives.requests[usize::from(TOOL)][tool_requests..]
+            .iter()
+            .all(|request| matches!(request, Request::Sdo([0x40, 0x18, 0x10, ..]))));
+        drives.unsupported_product = None;
+    }
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        state.change_motion(Command::DisableGripper),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    {
+        let mut drives = can.drives.lock().unwrap();
+        assert_eq!(drives.mode[usize::from(TOOL)], 0);
+        assert_eq!(drives.mode[1..=6], [MeowMotorMode::Mit.command_code(); 6]);
+        assert_eq!(drives.requests[0].len(), arm_requests);
+        assert!(
+            drives.requests[usize::from(TOOL)][tool_requests..].ends_with(&[
+                Request::Sdo([0x2f, 1, 0x44, 0, 0, 0, 0, 0]),
+                Request::Sdo([0x40, 2, 0x44, 0, 0, 0, 0, 0]),
+            ])
+        );
+        drives.pause_tpdo1 = None;
+    }
+    assert_holding_away_from_storage(&can, &mut status, midway_q, Some(&reason)).await;
+    let session = state.inner.into_inner().session.unwrap();
+    session.tx.close();
+    session.task.await.unwrap();
+    source.abort();
+}
+
+async fn assert_parking_stops_after_feedback_loss(node: u8) {
+    let can = Arc::new(Network::default());
+    let limits = serde_json::from_str(r#"{"velocity":0.1,"acceleration":1,"jerk":4}"#).unwrap();
+    let (state, mut status, source) = park_gr80_partway(&can, limits, 0.04).await;
+    let midway_q = status.borrow().feedback.as_ref().unwrap().q[0];
+    let timeout = Duration::from_secs(2);
+    // Isolate the position watchdog: the node still sends heartbeats and TPDO2.
+    can.drives.lock().unwrap().pause_tpdo1 = Some(node);
+    let interruption = tokio::time::timeout(
+        timeout,
+        status.wait_for(|s| s.motion_interruption.is_some()),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .motion_interruption
+    .clone()
+    .unwrap();
+    assert!(
+        interruption.contains(&format!("0x{node:02X}: TPDO1 position feedback is stale")),
+        "{interruption}"
+    );
+    can.drives.lock().unwrap().pause_tpdo1 = None;
+
+    assert_holding_away_from_storage(&can, &mut status, midway_q, Some(&interruption)).await;
+    let goal = status.borrow().feedback.as_ref().unwrap().q.clone();
+    state
+        .change_motion(|r| Command::Move(goal, limits, r))
+        .await
+        .unwrap();
+    assert!(status.borrow().motion_interruption.is_none());
+
+    let session = state.inner.into_inner().session.unwrap();
+    session.tx.close();
+    session.task.await.unwrap();
+    source.abort();
+}
+
+async fn assert_holding_away_from_storage(
+    can: &Network,
+    status: &mut watch::Receiver<Status>,
+    midway_q: f64,
+    interruption: Option<&str>,
+) {
+    let timeout = Duration::from_secs(2);
+    tokio::time::timeout(
+        timeout,
+        status.wait_for(|s| s.mode == Mode::Hold && s.feedback.as_ref().is_some_and(|f| !f.moving)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let j1_command = || {
+        can.drives.lock().unwrap().requests[0]
+            .iter()
+            .rev()
+            .find_map(Request::j1_position_target)
+            .unwrap()
+    };
+    let stopped = j1_command();
+    assert_ne!(stopped, encode_j1_position(0.));
+    for _ in 0..3 {
+        tokio::time::timeout(timeout, status.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        let current = status.borrow_and_update();
+        let measured = current.feedback.as_ref().unwrap();
+        assert!(!measured.moving);
+        assert!((measured.q[0] - midway_q).abs() < 1e-8);
+        if let Some(reason) = interruption {
+            assert!(!measured.at_goal);
+            assert_eq!(current.motion_interruption.as_deref(), Some(reason));
+        }
+        assert_eq!(j1_command(), stopped, "original parking motion resumed");
+    }
+}
+
+async fn pause_gr80_until_waiting(can: &Network, status: &mut watch::Receiver<Status>) {
+    can.drives.lock().unwrap().pause_tpdo1 = Some(TOOL);
+    // Synchronize on the servo detecting stale GR80 feedback so callers can
+    // act inside the recovery window instead of racing a test-side sleep.
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        status.wait_for(|s| {
+            s.feedback.is_none()
+                && s.motion_interruption.is_none()
+                && s.error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("0x0F: TPDO1 position feedback is stale"))
+        }),
+    )
+    .await
+    .expect("servo never waited for the missing tool feedback")
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gr80_park_replans_from_measured_joints_after_a_short_tool_feedback_gap() {
+    let can = Arc::new(Network::default());
+    let limits = serde_json::from_str(r#"{"velocity":0.5,"acceleration":2,"jerk":20}"#).unwrap();
+    let (state, mut status, source) = park_gr80_partway(&can, limits, 0.005).await;
+    let measured = status.borrow().feedback.as_ref().unwrap().q[0];
+    let measured_target = encode_j1_position((measured / TAU) as f32);
+    let timeout = Duration::from_secs(3);
+    pause_gr80_until_waiting(&can, &mut status).await;
+    let resume_index = {
+        let mut drives = can.drives.lock().unwrap();
+        let previous = drives.requests[0]
+            .iter()
+            .rev()
+            .find_map(Request::j1_position_target)
+            .unwrap();
+        drives.pause_tpdo1 = None;
+        assert!(
+            previous.abs_diff(measured_target) > 2,
+            "fixture must distinguish the old reference from measured J1"
+        );
+        drives.requests[0].len()
+    };
+    // Wait for the original parking endpoint on the wire before simulating arrival.
+    let parking_target = encode_j1_position(0.);
+    tokio::time::timeout(timeout, async {
+        let mut next = resume_index;
+        let mut first = true;
+        loop {
+            {
+                let drives = can.drives.lock().unwrap();
+                for p in drives.requests[0][next..].iter().filter_map(Request::j1_position_target) {
+                    if first {
+                        assert!(p.abs_diff(measured_target) <= 2,
+                            "first recovered J1 command {p} must start from measured {measured_target}");
+                        first = false;
+                    }
+                    if p == parking_target { return; }
+                }
+                next = drives.requests[0].len();
+            }
+            if let Some(reason) = &status.borrow().motion_interruption {
+                panic!("replanned parking interrupted before reaching its endpoint: {reason}");
+            }
+            tokio::time::sleep(PERIOD).await;
+        }
+    }).await.unwrap_or_else(|_| panic!("parking never resumed to its original endpoint: {}",
+        serde_json::to_string(&*status.borrow()).unwrap()));
+    can.drives.lock().unwrap().j1_position = 0;
+    tokio::time::timeout(
+        timeout,
+        status.wait_for(|s| {
+            s.mode == Mode::Hold
+                && s.motion_interruption.is_none()
+                && s.error.is_none()
+                && s.feedback
+                    .as_ref()
+                    .is_some_and(|f| f.at_goal && f.q[0] == 0.)
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let session = state.inner.into_inner().session.unwrap();
+    session.tx.close();
+    session.task.await.unwrap();
+    source.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gr80_park_brakes_after_operator_stop_during_tool_feedback_gap() {
+    let can = Arc::new(Network::default());
+    let limits = serde_json::from_str(r#"{"velocity":0.1,"acceleration":1,"jerk":4}"#).unwrap();
+    let (state, mut status, source) = park_gr80_partway(&can, limits, 0.04).await;
+    let midway_q = status.borrow().feedback.as_ref().unwrap().q[0];
+    pause_gr80_until_waiting(&can, &mut status).await;
+    // The immediate brake plan cannot read the stalled tool. The pending
+    // operator stop must still take effect when the encoder starts reporting.
+    let error = state
+        .change_motion(|r| Command::Stop(limits, r))
+        .await
+        .unwrap_err();
+    assert!(
+        error.contains("0x0F: TPDO1 position feedback is stale"),
+        "{error}"
+    );
+    can.drives.lock().unwrap().pause_tpdo1 = None;
+    assert_holding_away_from_storage(&can, &mut status, midway_q, None).await;
+    let session = state.inner.into_inner().session.unwrap();
+    session.tx.close();
+    session.task.await.unwrap();
+    source.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gr80_park_brakes_on_a_second_tool_feedback_gap_in_the_same_move() {
+    let can = Arc::new(Network::default());
+    let limits = serde_json::from_str(r#"{"velocity":0.1,"acceleration":1,"jerk":4}"#).unwrap();
+    let (state, mut status, source) = park_gr80_partway(&can, limits, 0.04).await;
+    let midway_q = status.borrow().feedback.as_ref().unwrap().q[0];
+    pause_gr80_until_waiting(&can, &mut status).await;
+    can.drives.lock().unwrap().pause_tpdo1 = None;
+    let timeout = Duration::from_secs(2);
+    tokio::time::timeout(
+        timeout,
+        status.wait_for(|s| {
+            s.motion_interruption.is_none()
+                && s.error.is_none()
+                && s.feedback.as_ref().is_some_and(|f| f.moving)
+        }),
+    )
+    .await
+    .expect("first GR80 dropout must recover")
+    .unwrap();
+    can.drives.lock().unwrap().pause_tpdo1 = Some(TOOL);
+    // Observe the first failure on this second dropout and restore feedback
+    // immediately. A duplicate grace period must fail this assertion.
+    let first_error = tokio::time::timeout(
+        timeout,
+        status.wait_for(|s| s.error.is_some() || s.motion_interruption.is_some()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let reason = first_error
+        .motion_interruption
+        .clone()
+        .expect("second dropout cannot replan again");
+    drop(first_error);
+    assert!(
+        reason.contains("0x0F: TPDO1 position feedback is stale"),
+        "{reason}"
+    );
+    can.drives.lock().unwrap().pause_tpdo1 = None;
+    assert_holding_away_from_storage(&can, &mut status, midway_q, Some(&reason)).await;
+    let session = state.inner.into_inner().session.unwrap();
+    session.tx.close();
+    session.task.await.unwrap();
+    source.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn disconnect_with_enabled_drives_stops_heartbeat_and_leaves_motor_modes_untouched() {
     for control in [Control::Hold, Control::Float] {
         let can = Arc::new(Network::default());
         can.drives.lock().unwrap().nmt.fill(127);
         let feedback = tokio::spawn(can.clone().feedback());
-        let (_, tx, _status, task) = start_gp80_session(&can).await;
+        let (_, tx, _status, task) = start_gripper_session(&can, "gp80").await;
         let gains = Gains {
             kp: [0.; AXES],
             kd: [0.; AXES],
@@ -872,12 +1383,12 @@ async fn disconnect_with_enabled_drives_stops_heartbeat_and_leaves_motor_modes_u
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn switching_to_float_tracks_the_hand_guided_position_on_the_bus() {
     let can = Arc::new(Network::default());
     can.drives.lock().unwrap().nmt.fill(127);
     let feedback = tokio::spawn(can.clone().feedback());
-    let (installation, tx, mut status, task) = start_gp80_session(&can).await;
+    let (installation, tx, mut status, task) = start_gripper_session(&can, "gp80").await;
     let gains = Gains {
         kp: [1.; AXES],
         kd: [0.; AXES],
@@ -944,8 +1455,11 @@ async fn initial_factory_read_error_reports_the_axis_and_connect_can_be_retried(
         .await
         .err()
         .unwrap();
-    assert!(error.contains("(3,") && error.contains("0x08000020"), "{error}");
-    let arm = initialize_arm(can.clone(), config, &[]).await.unwrap();
+    assert!(
+        error.contains("(3,") && error.contains("0x08000020"),
+        "{error}"
+    );
+    let (arm, _) = initialize_arm(can.clone(), config, &[]).await.unwrap();
     assert_eq!(
         arm.cached_factory_calibration(CAL_AXIS)
             .unwrap()
@@ -958,7 +1472,7 @@ async fn initial_factory_read_error_reports_the_axis_and_connect_can_be_retried(
     feedback.abort();
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reread_one_axis_then_brake_and_release_during_delayed_gripper_readback() {
     let can = Arc::new(Network::default());
     {
@@ -968,7 +1482,7 @@ async fn reread_one_axis_then_brake_and_release_during_delayed_gripper_readback(
         drives.detail[usize::from(TOOL)] = 0x80;
     }
     let feedback_task = tokio::spawn(can.clone().feedback());
-    let (installation, tx, mut status, task) = start_gp80_session(&can).await;
+    let (installation, tx, mut status, task) = start_gripper_session(&can, "gp80").await;
     assert_eq!(
         status.borrow().factory[2],
         FactoryReading::Valid { factor: 1. }

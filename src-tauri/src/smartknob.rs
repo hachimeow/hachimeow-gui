@@ -26,6 +26,7 @@
 //! Unlike HopeA3 (fixed 3-motor chassis) the knob is a *single* motor whose
 //! node-id the user picks at runtime from the discovered devices.
 
+use crate::timer_resolution::TimerResolution;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
@@ -584,46 +585,6 @@ pub struct SmartKnobState {
 
 // ───────────────────────────── the driver ───────────────────────────────────
 
-/// Windows timer precision belongs to the host-side haptic loop, not to the
-/// application process. Acquiring it here keeps every v1.4 window on the stock
-/// system timer until a CANopen SmartKnob is actually running.
-struct SmartKnobTimerResolution {
-    #[cfg(windows)]
-    active: bool,
-}
-
-impl SmartKnobTimerResolution {
-    fn acquire() -> Self {
-        #[cfg(windows)]
-        {
-            let active = unsafe { windows_sys::Win32::Media::timeBeginPeriod(1) } == 0;
-            if active {
-                log::info!("SmartKnob: Windows timer resolution requested at 1 ms");
-            } else {
-                log::warn!("SmartKnob: Windows timeBeginPeriod(1) failed");
-            }
-            Self { active }
-        }
-
-        #[cfg(not(windows))]
-        {
-            Self {}
-        }
-    }
-}
-
-impl Drop for SmartKnobTimerResolution {
-    fn drop(&mut self) {
-        #[cfg(windows)]
-        if self.active {
-            unsafe {
-                windows_sys::Win32::Media::timeEndPeriod(1);
-            }
-            log::info!("SmartKnob: restored the Windows timer resolution");
-        }
-    }
-}
-
 /// A running SmartKnob: owns the high-rate haptic loop for one motor.
 pub struct SmartKnob {
     node_id: u8,
@@ -643,7 +604,7 @@ pub struct SmartKnob {
     custom_config_dirty: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
     task: JoinHandle<()>,
-    _timer_resolution: SmartKnobTimerResolution,
+    _timer_resolution: TimerResolution,
 }
 
 /// How many times to attempt motor init before giving up (init can be flaky).
@@ -728,7 +689,7 @@ impl SmartKnob {
         }));
         let running = Arc::new(AtomicBool::new(true));
 
-        let timer_resolution = SmartKnobTimerResolution::acquire();
+        let timer_resolution = TimerResolution::acquire();
         let task = {
             let mgr = mgr.clone();
             let bus = bus.clone();

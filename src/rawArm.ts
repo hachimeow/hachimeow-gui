@@ -53,6 +53,7 @@ export interface ArmStatus {
   goal_tolerance: GoalTolerance;
   feedback: ArmFeedback | null;
   error: string | null;
+  motion_interruption: string | null;
 }
 interface Connection {
   iface: string; data_bitrate: number; installation: Installation; factory: FactoryReading[];

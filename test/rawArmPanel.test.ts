@@ -102,7 +102,7 @@ function panel(t: TestContext, lang = "en") {
   const factory: FactoryReading[] = q.map(() => ({ state: "valid", factor: 1 }));
   const session = { iface: "can0", data_bitrate: 5000000, arm_xml: "<robot />", tool_xml: "<tool />", model, factory, gravity_scale: q.map(() => 1),
     installation: defaults.installation, gains: defaults.gains, limits: defaults.limits, goal_tolerance: defaults.goalTolerance };
-  const status = { mode: "monitor", gravity_scale: q.map(() => 1), goal_tolerance: defaults.goalTolerance, error: null,
+  const status = { mode: "monitor", gravity_scale: q.map(() => 1), goal_tolerance: defaults.goalTolerance, error: null, motion_interruption: null,
     feedback: { tcp: pose, q, preview_seed: { q, tcp: pose }, tool: { position: 0, model_position: 0 }, gravity_nm: null } };
   Object.assign(ipc, {
     raw_arm_session: () => null, raw_arm_model: () => ({ ...model, tool: gr80 }),
@@ -148,6 +148,8 @@ function panel(t: TestContext, lang = "en") {
     get gripperReadout() { return node.root.findByType(gripper.RawArmGripper).findByProps({ className: "raw-arm__detail" }).children; },
     get viewer() { return node.root.findByType("ArmViewer").props; },
     get paragraphs() { return node.root.findAllByType("p").map((item: any) => item.props.children); },
+    get modeText() { return node.root.findByType("Tag").props.children; },
+    alertDescription: (title: string) => node.root.findAllByType("Alert").find((item: any) => item.props.message === title)?.props.description,
     get alerts() { return node.root.findAllByType("Alert").map((item: any) => item.props.message); },
   };
 }
@@ -198,6 +200,39 @@ for (const { tool, entry, mode } of [
     assert.deepEqual(p.calls.filter(c => c.command === "raw_arm_park"), [{
       command: "raw_arm_park", args: { gains: p.session.gains, limits: p.session.limits, gripper: expectedGripper },
     }]);
+    assert.deepEqual(p.alerts, []);
+  });
+}
+
+for (const [lang, interrupted, cause, arrived] of [
+  ["zh", "轨迹已中断", "轨迹中断原因", "位置保持 · 已到位"],
+  ["en", "Trajectory interrupted", "Cause of trajectory interruption", "Position hold · at goal"],
+]) {
+  test(`a trajectory interruption stays visible through a failed status poll (${lang})`, async t => {
+    const p = panel(t, lang);
+    let poll!: () => Promise<void>;
+    t.mock.method(window, "setTimeout", (callback: () => Promise<void>, delay: number) => {
+      if (delay === 50) poll = callback;
+      return 1;
+    });
+    const reason = "CAN node 0x03: TPDO1 position feedback is stale";
+    const stationary = { ...p.status, mode: "hold", feedback: { ...p.status.feedback, moving: false, at_goal: true } };
+    p.ipc.raw_arm_session = () => p.session;
+    p.ipc.raw_arm_status = () => ({ ...stationary, motion_interruption: reason, error: reason });
+    await p.open();
+    assert.equal(p.modeText, interrupted);
+    assert.deepEqual(p.alerts, [cause]);
+    assert.equal(p.alertDescription(cause), reason);
+
+    p.ipc.raw_arm_status = () => { throw new Error("status unavailable"); };
+    await act(poll);
+    assert.equal(p.modeText, interrupted);
+    assert.equal(p.alertDescription(cause), reason);
+    assert.ok(p.alerts.some((text: string) => text.includes("status unavailable")));
+
+    p.ipc.raw_arm_status = () => stationary;
+    await act(poll);
+    assert.equal(p.modeText, arrived);
     assert.deepEqual(p.alerts, []);
   });
 }

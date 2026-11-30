@@ -1,15 +1,17 @@
-use super::commands::{Command, Inbox};
-use super::gripper::ToolFeedback;
+use super::commands::{Command, Inbox, Reply};
+use super::gripper::{GripperSdo, ToolFeedback};
 use super::model::{feedback_poses, Limits, Pose, PreviewSeed, ToolInfo, ToolKind, AXES, Q};
 use anyhow::{anyhow, ensure, Context, Result};
+use can_transport::CanBus;
 use hex_arm::hardware::{
     ArmBus, AxisControl, BusConfig, CycleReport, Direction, GoalTolerance, MeowMotorLogic, Servo,
     ToolEncoder,
 };
 use hex_arm::{ArmModel, JointState};
-use hex_motor::meow_motor::MeowFactoryCalibration;
+use hex_motor::meow_motor::{MeowFactoryCalibration, MeowMotorMode};
 use serde::{Deserialize, Serialize};
 use std::f64::consts::TAU;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use tokio::time::{interval, MissedTickBehavior};
@@ -17,6 +19,80 @@ use tokio::time::{interval, MissedTickBehavior};
 const PERIOD: Duration = Duration::from_millis(4);
 const DISPLAY_PERIOD: Duration = Duration::from_millis(40);
 const TOOL: u8 = 0x0f;
+// Allow one replan within eight configured TPDO periods, measured from the
+// last verified GR80 sample. All actual servo frames still require fresh PDOs.
+const GR80_REPLAN_WINDOW: Duration = Duration::from_millis(32);
+
+fn stale_position(error: &hex_arm::Error) -> Option<u8> {
+    match error {
+        hex_arm::Error::Node { node, reason } if reason == "TPDO1 position feedback is stale" => {
+            Some(*node)
+        }
+        _ => None,
+    }
+}
+
+struct Gr80Move {
+    goal: Vec<f64>,
+    last_sample: Instant,
+    tool_mode: MeowMotorLogic,
+}
+
+impl Gr80Move {
+    fn sample(servo: &Servo<'_>) -> hex_arm::Result<Option<(Instant, MeowMotorLogic)>> {
+        Ok(servo.tool_status()?.and_then(|state| {
+            let mode = state.logic?;
+            matches!(
+                mode,
+                MeowMotorLogic::Disabled | MeowMotorLogic::Enabled(MeowMotorMode::ProfilePosition)
+            )
+            .then_some((state.connection.last_tpdo1?, mode))
+        }))
+    }
+
+    async fn replan(
+        &self,
+        servo: &mut Servo<'_>,
+        limits: &[hex_arm::AxisLimits],
+    ) -> hex_arm::Result<()> {
+        let deadline = self.last_sample + GR80_REPLAN_WINDOW;
+        let expired = || hex_arm::Error::Node {
+            node: TOOL,
+            reason: "TPDO1 position feedback is stale".into(),
+        };
+        loop {
+            if Instant::now() >= deadline {
+                return Err(expired());
+            }
+            match servo.tool_status() {
+                Ok(Some(state))
+                    if state.logic == Some(self.tool_mode)
+                        && state
+                            .connection
+                            .last_tpdo1
+                            .is_some_and(|t| t > self.last_sample) =>
+                {
+                    // move_joints checks the tool and all six axes afresh before
+                    // fitting a limited trajectory from measured position and velocity.
+                    servo.move_joints(&self.goal, limits)?;
+                    if Instant::now() >= deadline {
+                        return Err(expired());
+                    }
+                    return Ok(());
+                }
+                Err(e) if stale_position(&e) == Some(TOOL) => {}
+                Err(e) => return Err(e),
+                _ => {
+                    return Err(hex_arm::Error::Node {
+                        node: TOOL,
+                        reason: "GR80 mode or feedback changed during trajectory recovery".into(),
+                    })
+                }
+            }
+            tokio::time::sleep_until((Instant::now() + PERIOD).min(deadline).into()).await;
+        }
+    }
+}
 
 #[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct Installation {
@@ -310,6 +386,7 @@ pub(crate) struct Status {
     pub(super) mode: Mode,
     pub(super) feedback: Option<Feedback>,
     pub(super) error: Option<String>,
+    pub(super) motion_interruption: Option<String>,
     pub(super) gravity_scale: GravityScale,
     pub(super) goal_tolerance: ArrivalTolerance,
     #[serde(skip)]
@@ -439,6 +516,7 @@ fn set_goal_tolerance(tx: &watch::Sender<Status>, tolerance: ArrivalTolerance) {
 /// Only Release calls disable_arm. A failed tick never releases a loaded arm.
 async fn serve(
     servo: &mut Servo<'_>,
+    gripper_sdo: Option<&GripperSdo>,
     axes: &[AxisControl],
     tool: Option<&ToolInfo>,
     mode: Mode,
@@ -452,42 +530,126 @@ async fn serve(
     let mut limits: Option<[hex_arm::AxisLimits; AXES]> = None;
     let mut refresh_arrival = false;
     let mut interrupted_by = None;
+    let mut gr80_move: Option<Gr80Move> = None;
+    let mut gripper_tick_error = None;
+    let mut pending_disable: Option<(_, Reply)> = None;
     loop {
-        let cmd = match interrupted_by.take() {
-            Some(cmd) => cmd,
-            None => tokio::select! {
+        let cmd = if gripper_tick_error.is_some() {
+            None
+        } else if let Some(cmd) = interrupted_by.take() {
+            Some(cmd)
+        } else if let Some((mut disable, reply)) = pending_disable.take() {
+            tokio::select! {
+                biased;
+                urgent = rx.priority() => {
+                    let _ = reply.send(Err("Gripper disable interrupted. Check measured gripper state.".into()));
+                    Some(urgent?)
+                }
+                result = &mut disable => {
+                    let _ = reply.send(result);
+                    continue;
+                }
                 _ = timer.tick() => {
-                    // After an interrupted move, resume with a measured-state brake.
-                    // Do not jump ahead to the point the old wall-clock profile reached.
-                    let result = async {
-                        if brake_after_gap {
-                            if let Some(l) = limits { servo.stop(&l)?; }
-                            brake_after_gap = false;
+                    pending_disable = Some((disable, reply));
+                    None
+                }
+            }
+        } else {
+            tokio::select! {
+                _ = timer.tick() => None,
+                cmd = rx.recv() => Some(cmd?),
+            }
+        };
+        let Some(cmd) = cmd else {
+            let result = async {
+                if let Some(e) = gripper_tick_error.take() {
+                    return Err(e);
+                }
+                if brake_after_gap {
+                    if let Some(l) = limits {
+                        servo.stop(&l)?;
+                    }
+                    brake_after_gap = false;
+                }
+                servo.tick().await
+            }
+            .await;
+            match result {
+                Ok(report) => {
+                    if report.at_trajectory_end {
+                        limits = None;
+                        gr80_move = None;
+                    } else if let Some(motion) = &mut gr80_move {
+                        match Gr80Move::sample(servo) {
+                            Ok(Some((stamp, mode))) => {
+                                motion.last_sample = stamp;
+                                motion.tool_mode = mode;
+                            }
+                            Err(e) if stale_position(&e) == Some(TOOL) => {}
+                            _ => gr80_move = None,
                         }
-                        servo.tick().await
-                    }.await;
-                    match result {
-                        Ok(report) if refresh_arrival || previous_ui.elapsed() >= DISPLAY_PERIOD => {
-                            if report.at_trajectory_end { limits = None; }
-                            let at_goal = tx.borrow().goal_tolerance.at_goal(mode, &report);
-                            publish(tx, mode, Feedback::from_cycle(servo, tool.map(|t| t.kind), &report, at_goal));
-                            refresh_arrival = false;
-                            previous_ui = Instant::now();
-                        }
-                        Ok(_) => {}
-                        Err(e) => {
-                            brake_after_gap = limits.is_some();
-                            if previous_ui.elapsed() >= DISPLAY_PERIOD
-                                || (refresh_arrival && tx.borrow().feedback.is_some()) {
-                                publish(tx, mode, Err(e.into()));
-                                previous_ui = Instant::now();
+                    }
+                    if refresh_arrival || previous_ui.elapsed() >= DISPLAY_PERIOD {
+                        let status = tx.borrow();
+                        let at_goal = status.motion_interruption.is_none()
+                            && status.goal_tolerance.at_goal(mode, &report);
+                        drop(status);
+                        publish(
+                            tx,
+                            mode,
+                            Feedback::from_cycle(servo, tool.map(|t| t.kind), &report, at_goal),
+                        );
+                        refresh_arrival = false;
+                        previous_ui = Instant::now();
+                    }
+                }
+                Err(mut e) => {
+                    if let (Some(motion), Some(axes_limits)) = (gr80_move.take(), limits.as_ref()) {
+                        if stale_position(&e) == Some(TOOL)
+                            && motion.last_sample.elapsed() < GR80_REPLAN_WINDOW
+                        {
+                            publish(tx, mode, Err(anyhow!(e.to_string())));
+                            let recovered = tokio::select! {
+                                biased;
+                                urgent = rx.priority() => {
+                                    // A Stop issued while feedback is stale must still brake
+                                    // once feedback returns, even if its immediate plan fails.
+                                    brake_after_gap = true;
+                                    interrupted_by = Some(urgent?);
+                                    continue;
+                                }
+                                result = motion.replan(servo, axes_limits) => result,
+                            };
+                            match recovered {
+                                Ok(()) => {
+                                    refresh_arrival = true;
+                                    timer.reset_immediately();
+                                    continue;
+                                }
+                                Err(reason) => e = reason,
                             }
                         }
                     }
-                    continue;
+                    brake_after_gap = limits.is_some();
+                    if brake_after_gap && tx.borrow().motion_interruption.is_none() {
+                        let reason = e.to_string();
+                        log::warn!("Raw CAN arm trajectory interrupted: {reason}");
+                        // Keep the first cause through braking and subsequent healthy feedback.
+                        tx.send_modify(|s| {
+                            s.motion_interruption = Some(reason);
+                            s.feedback = None;
+                            s.error = None;
+                        });
+                        previous_ui = Instant::now();
+                    } else if previous_ui.elapsed() >= DISPLAY_PERIOD
+                        || (refresh_arrival && tx.borrow().feedback.is_some())
+                    {
+                        publish(tx, mode, Err(e.into()));
+                        previous_ui = Instant::now();
+                    }
                 }
-                cmd = rx.recv() => cmd?,
-            },
+            }
+            continue;
         };
         match cmd {
             Command::SetGoalTolerance(tolerance, reply) => {
@@ -499,11 +661,51 @@ async fn serve(
                 let result = set_gravity_scale(tx, scale, Some(servo));
                 let _ = reply.send(result.map_err(|e| e.to_string()));
             }
-            Command::MoveGripper(motion, reply) => {
-                interrupted_by = rx.gripper(motion.execute(servo, tool, PERIOD), reply).await;
-            }
-            Command::DisableGripper(reply) => {
-                interrupted_by = rx.gripper(servo.disable_gripper(PERIOD), reply).await;
+            cmd @ (Command::MoveGripper(..) | Command::DisableGripper(_)) => {
+                let (motion, reply) = match cmd {
+                    Command::MoveGripper(motion, reply) => (Some(motion), reply),
+                    Command::DisableGripper(reply) => (None, reply),
+                    _ => unreachable!(),
+                };
+                // Both SDK operations run nested servo ticks. Commit a pending
+                // brake before either can service the previous reference.
+                if brake_after_gap {
+                    if let Some(l) = limits {
+                        if let Err(e) = servo.stop(&l) {
+                            if let (None, Some(gripper)) = (&motion, gripper_sdo) {
+                                // The SDK's disable operation runs nested servo ticks.
+                                // Keep using this loop's measured brake and service the
+                                // tool's independent mode write on the same transport.
+                                pending_disable = Some((
+                                    Box::pin(async move {
+                                        gripper
+                                            .disable_without_position()
+                                            .await
+                                            .map_err(|e| format!("{e:#}"))
+                                    }),
+                                    reply,
+                                ));
+                                continue;
+                            }
+                            let _ = reply.send(Err(e.to_string()));
+                            continue;
+                        }
+                    }
+                    brake_after_gap = false;
+                }
+                let operation = async {
+                    match motion {
+                        Some(motion) => motion.execute(servo, tool, PERIOD).await,
+                        None => servo.disable_gripper(PERIOD).await,
+                    }
+                };
+                match rx.gripper(operation, reply).await {
+                    Ok(cmd) => interrupted_by = cmd,
+                    Err(error) if limits.is_some() && stale_position(&error).is_some() => {
+                        gripper_tick_error = Some(error)
+                    }
+                    Err(_) => {} // The gripper caller already received its SDO error.
+                }
             }
             Command::Move(goal, l, reply) => {
                 let res = (|| -> Result<()> {
@@ -513,7 +715,15 @@ async fn serve(
                     );
                     let axes_limits = l.axes()?;
                     servo.move_joints(&goal, &axes_limits)?;
-                    mark_motion_started(tx, Some(l));
+                    gr80_move = tool
+                        .filter(|t| t.kind == ToolKind::Gr80)
+                        .and_then(|_| Gr80Move::sample(servo).ok().flatten())
+                        .map(|(last_sample, tool_mode)| Gr80Move {
+                            goal,
+                            last_sample,
+                            tool_mode,
+                        });
+                    mark_motion_started(tx, Some(l), true);
                     limits = Some(axes_limits);
                     brake_after_gap = false;
                     Ok(())
@@ -521,6 +731,10 @@ async fn serve(
                 let _ = reply.send(res.map_err(|e| e.to_string()));
             }
             Command::Stop(l, reply) => {
+                gr80_move = None;
+                // Stop may beat the tick that first detects missing feedback.
+                // Keep it pending until a measured brake replaces the active move.
+                brake_after_gap = limits.is_some();
                 let res = (|| -> Result<()> {
                     ensure!(
                         mode == Mode::Hold,
@@ -530,7 +744,7 @@ async fn serve(
                     let valid = edited.is_ok();
                     let axes_limits = edited.or_else(|error| limits.ok_or(error))?;
                     servo.stop(&axes_limits)?;
-                    mark_motion_started(tx, valid.then_some(l));
+                    mark_motion_started(tx, valid.then_some(l), false);
                     limits = Some(axes_limits);
                     brake_after_gap = false;
                     Ok(())
@@ -558,8 +772,11 @@ async fn serve(
     }
 }
 
-fn mark_motion_started(tx: &watch::Sender<Status>, limits: Option<Limits>) {
+fn mark_motion_started(tx: &watch::Sender<Status>, limits: Option<Limits>, new_goal: bool) {
     tx.send_modify(|s| {
+        if new_goal {
+            s.motion_interruption = None;
+        }
         if limits.is_some() {
             s.limits = limits;
         }
@@ -571,7 +788,7 @@ fn mark_motion_started(tx: &watch::Sender<Status>, limits: Option<Limits>) {
 }
 
 pub(super) async fn run(
-    mut bus: ArmBus,
+    (mut bus, transport): (ArmBus, Arc<dyn CanBus>),
     mut model: ArmModel,
     mut axes: Vec<AxisControl>,
     overrides: [Option<f64>; AXES],
@@ -583,6 +800,9 @@ pub(super) async fn run(
     timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut next = None;
     let mut mode = Mode::Monitor;
+    let gripper_sdo = tool
+        .as_ref()
+        .and_then(|_| GripperSdo::from_session(transport, &bus, TOOL));
     let encoder = tool.as_ref().map(|(_, e)| *e);
     let tool = tool.as_ref().map(|(info, _)| info);
     loop {
@@ -629,11 +849,21 @@ pub(super) async fn run(
                         tx.send_modify(|s| {
                             s.mode = mode;
                             s.error = None;
+                            s.motion_interruption = None;
                             s.feedback = None;
                             s.gains = Some(gains);
                         });
                         let _ = reply.send(Ok(()));
-                        next = serve(&mut servo, &axes, tool, mode, &mut rx, &tx).await;
+                        next = serve(
+                            &mut servo,
+                            gripper_sdo.as_ref(),
+                            &axes,
+                            tool,
+                            mode,
+                            &mut rx,
+                            &tx,
+                        )
+                        .await;
                         if next.is_none() {
                             break;
                         }

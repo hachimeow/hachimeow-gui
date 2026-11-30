@@ -85,6 +85,8 @@ export function RawArmPanel() {
   const measuredTarget = liveSeed && "q" in liveSeed ? liveSeed : null;
   const feedbackError = liveSeed && "error" in liveSeed ? liveSeed.error : null;
   const mode = status?.mode ?? "monitor";
+  const interruption = status?.motion_interruption;
+  const currentErrors = [commandError, status?.error].filter(error => error && error !== interruption);
   const appliedScale = status?.gravity_scale ?? retainedScale;
   const gravityScale = gravityDraft ?? appliedScale;
   const validScale = gravityScale.every(isGravityScale) ? gravityScale : null;
@@ -166,8 +168,11 @@ export function RawArmPanel() {
           seed(nextSeed.q, nextSeed.tcp);
         }
       } catch (e) {
-        if (alive && statusRequest.current === request) setStatus(old => ({ mode: old?.mode ?? "monitor", gravity_scale: old?.gravity_scale ?? retainedScale,
-          goal_tolerance: old?.goal_tolerance ?? defaultGoalTolerance, feedback: null, error: errMsg(e) }));
+        if (alive && statusRequest.current === request) setStatus(old => ({
+          mode: old?.mode ?? "monitor", gravity_scale: old?.gravity_scale ?? retainedScale,
+          goal_tolerance: old?.goal_tolerance ?? defaultGoalTolerance, feedback: null, error: errMsg(e),
+          motion_interruption: old?.motion_interruption ?? null,
+        }));
       } finally { if (alive) timer = window.setTimeout(poll, 50); }
     };
     void poll();
@@ -286,7 +291,7 @@ export function RawArmPanel() {
   const activeSources = [sources.firefly_y6?.name, assembly === "bare" ? null : sources[assembly]?.name].filter(Boolean);
   const modeText = !connected ? (zh ? "离线预览" : "Offline preview") : {
     monitor: zh ? "已初始化 · 监视" : "Initialized · monitor",
-    hold: holdStatus(feedback, zh),
+    hold: interruption ? (zh ? "轨迹已中断" : "Trajectory interrupted") : holdStatus(feedback, zh),
     float: zh ? "零重力拖动" : "Gravity-compensated hand-guiding",
     recovery: zh ? "请检查各轴模式" : "Check drive modes",
   }[mode];
@@ -309,13 +314,14 @@ export function RawArmPanel() {
       </Button>
       <Button loading={operation === "clearErrors"} disabled={locked || !model || !iface.trim()}
         onClick={() => void action(clearErrors, "clearErrors")}>{zh ? "清除电机错误" : "Clear motor errors"}</Button>
-      <Tag color={connected ? "cyan" : "default"}>{modeText}</Tag>
+      <Tag color={interruption ? "error" : connected ? "cyan" : "default"}>{modeText}</Tag>
     </div>
     <p className="raw-arm__detail">{zh
       ? "清错或初始化前，请停止这条 CAN 总线上的 hex-controller 和其他电机控制程序。"
       : "Stop hex-controller and other motor control programs on this CAN bus before clearing errors or initializing."}</p>
     {modelError && <Alert type="error" showIcon message={modelError} />}
-    {(commandError || status?.error) && <Alert type="error" showIcon message={[commandError, status?.error].filter(Boolean).join(" · ")} />}
+    {interruption && <Alert type="error" showIcon message={zh ? "轨迹中断原因" : "Cause of trajectory interruption"} description={interruption} />}
+    {currentErrors.length > 0 && <Alert type="error" showIcon message={currentErrors.join(" · ")} />}
     {blockedAxes.length > 0 && <Alert type="warning" showIcon message={zh
       ? `${blockedAxes.join("、")} 缺少可用的力矩系数。请在「关节增益与安装标定」中重新读取后再使能。`
       : `No torque factor for ${blockedAxes.join(", ")}. Reread the calibration under Joint gains and installation calibration before enabling.`} />}

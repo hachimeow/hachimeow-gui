@@ -102,6 +102,10 @@ impl Sender {
 }
 
 impl Inbox {
+    pub(super) async fn priority(&mut self) -> Option<Command> {
+        self.priority.recv().await
+    }
+
     pub(super) fn invalidate_motion(&self) {
         self.epoch.fetch_add(1, Ordering::SeqCst);
     }
@@ -134,16 +138,16 @@ impl Inbox {
         &mut self,
         operation: impl Future<Output = hex_arm::Result<()>>,
         reply: Reply,
-    ) -> Option<Command> {
+    ) -> hex_arm::Result<Option<Command>> {
         tokio::select! {
             biased;
             urgent = self.priority.recv() => {
                 let _ = reply.send(Err("Gripper request interrupted. Check measured gripper state.".into()));
-                urgent
+                Ok(urgent)
             }
             result = operation => {
-                let _ = reply.send(result.map_err(|e| e.to_string()));
-                None
+                let _ = reply.send(result.as_ref().map(|_| ()).map_err(|e| e.to_string()));
+                result.map(|_| None)
             }
         }
     }
@@ -168,7 +172,7 @@ mod tests {
                     started.send(()).unwrap();
                     std::future::pending().await
                 };
-                let urgent = inbox.gripper(gripper, reply).await.unwrap();
+                let urgent = inbox.gripper(gripper, reply).await.unwrap().unwrap();
                 match urgent {
                     Command::Release(r) if release => {
                         inbox.invalidate_motion();
