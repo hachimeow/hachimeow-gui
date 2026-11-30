@@ -247,6 +247,13 @@ jobs:
           releaseName: "HachiMeow GUI v${{ needs.version.outputs.app_version }}"
           releaseDraft: true
           releaseBody: |
+            Windows and Raw CAN arm fixes since v1.8.0-rc.1:
+
+            - Prevent CAN send deadlocks during gripper commands and improve Windows control-loop timing.
+            - Recover once from brief GR80 feedback gaps; brake from measured state if feedback stays unavailable.
+            - Keep brake, release, gripper disable and disconnect responsive during interrupted operations.
+            - Preserve trajectory-interruption causes and exact storage-pose targets at joint limits.
+
             HachiMeow GUI with the Raw CAN arm workspace for Firefly Y6, GP80 and GR80.
 
             - Joint and TCP previews, measured-state motion, gravity-compensated hand-guiding and calibrated static-friction assistance.
