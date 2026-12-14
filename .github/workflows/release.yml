@@ -247,26 +247,32 @@ jobs:
           releaseName: "HachiMeow GUI v${{ needs.version.outputs.app_version }}"
           releaseDraft: true
           releaseBody: |
-            Windows and Raw CAN arm fixes since v1.8.0-rc.1:
+            ## HopeA3 (Raw Motor)
 
-            - Prevent CAN send deadlocks during gripper commands and improve Windows control-loop timing.
-            - Recover once from brief GR80 feedback gaps; brake from measured state if feedback stays unavailable.
-            - Keep brake, release, gripper disable and disconnect responsive during interrupted operations.
-            - Preserve trajectory-interruption causes and exact storage-pose targets at joint limits.
+            **Compatibility change since RC2.** HopeA3 now requires Meow Motor firmware on all three wheels (node IDs 21, 22 and 23). The previous HopeA3 panel used CiA402. Direct Control still supports individual CiA402 motors.
 
-            HachiMeow GUI with the Raw CAN arm workspace for Firefly Y6, GP80 and GR80.
+            - The default linear speed limit increased from 3 to 20 m/s. The manual drive target still defaults to 1 m/s. Check the applied limits before driving.
+            - The 500 Hz uncompressed MIT loop now reports wheel-derived speed, session peak, per-wheel velocity error and torque feedback. You can copy a telemetry snapshot or calculate wheel RPM without commanding motion.
 
-            - Joint and TCP previews, measured-state motion, gravity-compensated hand-guiding and calibrated static-friction assistance.
-            - Storage-pose parking, motor fault recovery and session disconnect.
-            - Updated GR80 input coordinates: −0.266 rad fully open, 0 fully closed.
-            - Fixed bundled model previews in packaged desktop applications.
-            - Includes the existing motor commissioning, CAN analysis, firmware update and IMU tools.
+            ## Firefly Y6 and grippers
 
-            Unsigned builds for Linux / Windows / macOS.
+            - The new Raw CAN arm workspace supports joint and TCP previews, gravity-compensated hand-guiding, storage-pose parking and motor fault recovery.
+            - GP80 uses opening in millimetres. GR80 uses input angle from −0.266 rad (fully open) to 0 (fully closed).
+            - Fixed CAN send deadlocks during gripper commands, improved Windows timing and added recovery for brief GR80 feedback gaps.
+            - Fixed 3D model previews in packaged desktop applications.
 
-            - **Linux** — `.deb` (`sudo apt install ./hexmeow-gui_*.deb`) or `.AppImage` (`chmod +x` then run).
-            - **Windows** — `.msi` or the NSIS `.exe` installer.
-            - **macOS** — `.dmg` (universal, Intel + Apple Silicon). Unsigned: right-click → Open the first time to get past Gatekeeper.
+            ## Firmware and IMU tools
+
+            - Added signed HPM V3 updates over USB and Classic CAN, with unified CAN device discovery and model selection for recovery.
+            - Added a dedicated HPM IMU workspace with dual fusion and diagnostic PDOs. Captures remain available after heartbeat loss.
+
+            ## Downloads
+
+            These builds are unsigned. The installers retain the `hexmeow-gui` filename.
+
+            - **Linux x86-64** — `.deb`, `.rpm` or `.AppImage`.
+            - **Windows x64** — `.msi` or the NSIS `.exe` installer.
+            - **macOS** — universal `.dmg` or `.app.tar.gz` for Intel and Apple Silicon.
 
       # For non-tag runs there is no Release, so attach the bundles to the run.
       - name: Upload artifacts
