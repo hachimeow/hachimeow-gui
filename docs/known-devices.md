@@ -83,7 +83,10 @@ do not confirm the device's IAP handshake identity or enable OTA by themselves.
 
 > SmartKnob and HopeA3 are **applications** that run *on* these motors, not
 > separate identities. SmartKnob lets the user choose one motor; the raw
-> HopeA3 application uses the fixed base Node-IDs `21`, `22`, and `23`.
+> HopeA3 application requires the same **Meow Motor** firmware as Motor Control
+> (not CiA402) on Node-IDs `21`, `22`, and `23`. Host `10` streams shared
+> uncompressed MIT targets at 500 Hz (`0x18A`) and mode changes (`0x28A`).
+> See [HopeA3 speed testing and readback](hopea3-speed-test.md).
 
 ---
 
