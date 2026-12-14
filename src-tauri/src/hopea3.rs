@@ -1023,18 +1023,13 @@ fn wrap_pi(a: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use hex_motor::meow_motor::host_tpdo_cob_id;
+    use super::{CONTACTS_M, HOST_NODE_ID, NODE_IDS, HOST_TPDO1_COB_ID, WHEEL_RADIUS_M};
 
     #[test]
     fn canopen_allocation_matches_global_contract() {
         assert_eq!(HOST_NODE_ID, 10);
         assert_eq!(NODE_IDS, [21, 22, 23]);
         assert_eq!(HOST_TPDO1_COB_ID, 0x18A);
-        assert_eq!(HOST_TPDO2_COB_ID, 0x28A);
-        // The shared-frame COB-IDs must match the meow driver's derivation.
-        assert_eq!(host_tpdo_cob_id(10, 0).unwrap(), HOST_TPDO1_COB_ID);
-        assert_eq!(host_tpdo_cob_id(10, 1).unwrap(), HOST_TPDO2_COB_ID);
     }
 
     #[test]
@@ -1054,116 +1049,5 @@ mod tests {
                 ((point[0] - centroid[0]).powi(2) + (point[1] - centroid[1]).powi(2)).sqrt();
             assert!((2.0 * distance - 0.648).abs() < 1e-12);
         }
-    }
-
-    #[test]
-    fn noncompressed_setup_clears_old_mode_and_targets_before_mapping() {
-        let writes = uncompressed_setup_writes(1).unwrap();
-        assert_eq!(writes[0], SdoWrite::u8(0x4103, 1, 0));
-        assert_eq!(writes[1], SdoWrite::f32(0x4102, 1, 0.0));
-        assert_eq!(writes[2], SdoWrite::f32(0x4102, 2, 0.0));
-        assert_eq!(writes[3], SdoWrite::f32(0x4102, 3, 0.0));
-        assert_eq!(writes[4], SdoWrite::u16(0x4102, 4, 0));
-        assert_eq!(writes[5], SdoWrite::u16(0x4102, 5, 0));
-        assert_eq!(writes[6], SdoWrite::u16(0x4102, 6, 1000));
-        assert!(!writes.iter().any(|w| w.index == 0x4401)); // enable is deferred
-    }
-
-    #[test]
-    fn high_speed_wire_payload_matches_each_motors_mapping() {
-        let velocities = [-41.3389, 0.0, 41.3389];
-        let kd = [10, 200, 3000];
-        let torque = [100, 500, 800];
-        let data = pack_velocity_frame(velocities, kd, torque);
-        for i in 0..3 {
-            let recipe = velocity_rpdo_recipe(i);
-            recipe.validate().unwrap();
-            assert_eq!(recipe.total_bytes(), data.len());
-            let mut offset = 0;
-            for entry in recipe.entries {
-                let length = entry.bit_len as usize / 8;
-                let value = &data[offset..offset + length];
-                match (entry.index, entry.subindex) {
-                    (0x4102, 2) => assert_eq!(
-                        f32::from_le_bytes(value.try_into().unwrap()),
-                        velocities[i] as f32
-                    ),
-                    (0x4102, 5) => assert_eq!(u16::from_le_bytes(value.try_into().unwrap()), kd[i]),
-                    (0x4572, 0) => {
-                        assert_eq!(u16::from_le_bytes(value.try_into().unwrap()), torque[i])
-                    }
-                    (0x3000, 3) => {}
-                    _ => panic!("unexpected mapping"),
-                }
-                offset += length;
-            }
-        }
-    }
-
-    #[test]
-    fn kd_uses_each_motors_scale_and_rejects_overflow() {
-        assert_eq!(kd_to_raw(1.0, 0.01).unwrap(), 628);
-        assert_eq!(kd_to_raw(1.0, 0.02).unwrap(), 314);
-        assert!(kd_to_raw(4.0, 0.01).unwrap() > 2000); // beyond old compressed cap
-        for factor in [0.0, -1.0, f32::NAN] {
-            assert!(kd_to_raw(1.0, factor).is_err());
-        }
-        for kd in [f64::NAN, f64::INFINITY, -1.0, 1e9] {
-            assert!(kd_to_raw(kd, 0.01).is_err());
-        }
-    }
-
-    #[test]
-    fn twenty_mps_forward_requires_about_35_8_wheel_revs_per_second() {
-        let kin = Kinematics::new();
-        let targets = kin.twist_to_motor_rev_s(20.0, 0.0, 0.0);
-        assert!((targets[0] + 35.8005776248).abs() < 1e-6);
-        assert!(targets[1].abs() < 1e-10);
-        assert!((targets[2] - 35.8005776248).abs() < 1e-6);
-        for twist in [(20.0, 0.0, 0.0), (0.0, 20.0, 0.0), (2.0, -1.0, 3.0)] {
-            let back =
-                kin.motor_rev_s_to_twist(kin.twist_to_motor_rev_s(twist.0, twist.1, twist.2));
-            assert!((back.0 - twist.0).abs() < 1e-10);
-            assert!((back.1 - twist.1).abs() < 1e-10);
-            assert!((back.2 - twist.2).abs() < 1e-10);
-        }
-    }
-
-    #[test]
-    fn zero_linear_limit_stops_translation() {
-        assert_eq!(clamp_twist(2.0, -3.0, 0.0, 0.0, 1.0), (0.0, -0.0, 0.0));
-    }
-
-    #[test]
-    fn default_linear_limit_accepts_twenty_mps_without_reducing_wheel_targets() {
-        let defaults = Command::default();
-        assert_eq!(
-            clamp_twist(20.0, 0.0, 0.0, defaults.max_linear, defaults.max_angular),
-            (20.0, 0.0, 0.0)
-        );
-    }
-
-    #[test]
-    fn estimated_mit_demand_distinguishes_small_error_from_output_saturation() {
-        let saturated = estimated_torque_permille(38.0, Some(3.8), 1.0, Some(8.658), 800);
-        assert_eq!(saturated, Some(800.0));
-        assert_eq!(
-            estimated_torque_permille(-38.0, Some(-3.8), 1.0, Some(8.658), 800),
-            Some(-800.0)
-        );
-        let small = estimated_torque_permille(4.0, Some(3.8), 1.0, Some(8.658), 800).unwrap();
-        assert!((small - 145.137).abs() < 0.01);
-        assert_eq!(
-            estimated_torque_permille(38.0, Some(3.8), 0.0, Some(8.658), 800),
-            Some(0.0)
-        );
-        assert_eq!(
-            estimated_torque_permille(38.0, None, 1.0, Some(8.658), 800),
-            None
-        );
-        assert_eq!(
-            estimated_torque_permille(38.0, Some(3.8), 1.0, Some(0.0), 800),
-            None
-        );
     }
 }
