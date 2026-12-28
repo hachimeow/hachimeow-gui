@@ -247,24 +247,16 @@ jobs:
           releaseName: "HachiMeow GUI v${{ needs.version.outputs.app_version }}"
           releaseDraft: true
           releaseBody: |
-            ## HopeA3 (Raw Motor)
+            ## Chassis IMU firmware updates over CAN
 
-            **Compatibility change since RC2.** HopeA3 now requires Meow Motor firmware on all three wheels (node IDs 21, 22 and 23). The previous HopeA3 panel used CiA402. Direct Control still supports individual CiA402 motors.
+            In Firmware Update, discover and select the bimu node, then choose **Connect IMU bootloader**. The updater verifies the device, resets only the selected IMU if its application is running, and connects to the V3 bootloader. Keep power connected. IMU data pauses during this operation.
 
-            - The default linear speed limit increased from 3 to 20 m/s. The manual drive target still defaults to 1 m/s. Check the applied limits before driving.
-            - The 500 Hz uncompressed MIT loop now reports wheel-derived speed, session peak, per-wheel velocity error and torque feedback. You can copy a telemetry snapshot or calculate wheel RPM without commanding motion.
+            - Fixed the `0x06020000 (ObjectDoesNotExist)` error when connecting from the running IMU application.
+            - Fixed rejection of the same IMU when its revision changes on entering the bootloader. The updater still checks the model, serial and bootloader UID.
+            - Fixed model validation in HPM recovery for nodes that already have a CANopen address.
+            - Clarified when hardware information becomes available and which local `.hpmota` files an OPEN device accepts.
 
-            ## Firefly Y6 and grippers
-
-            - The new Raw CAN arm workspace supports joint and TCP previews, gravity-compensated hand-guiding, storage-pose parking and motor fault recovery.
-            - GP80 uses opening in millimetres. GR80 uses input angle from −0.266 rad (fully open) to 0 (fully closed).
-            - Fixed CAN send deadlocks during gripper commands, improved Windows timing and added recovery for brief GR80 feedback gaps.
-            - Fixed 3D model previews in packaged desktop applications.
-
-            ## Firmware and IMU tools
-
-            - Added signed HPM V3 updates over USB and Classic CAN, with unified CAN device discovery and model selection for recovery.
-            - Added a dedicated HPM IMU workspace with dual fusion and diagnostic PDOs. Captures remain available after heartbeat loss.
+            Connecting does not write firmware. Select a compatible local package and confirm the upgrade separately.
 
             ## Downloads
 

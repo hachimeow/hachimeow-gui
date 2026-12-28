@@ -31,16 +31,18 @@ import "./DfuPanel.css";
 
 const MAX_FRONTEND_FILE_SIZE = 2 * 1024 * 1024;
 
-export function HpmDfuFlow({ onBusyChange, mode = "usb", recoveryToken, recoverySpec, recoveryProfile, selectedNode }: {
+export function HpmDfuFlow({ onBusyChange, mode = "usb", recoveryToken, recoverySpec, recoveryProfile, selectedNode, selectedProfile }: {
   onBusyChange: (busy: boolean) => void;
   mode?: "usb" | "selected-can" | "recovery-can";
   recoveryToken?: string; recoverySpec?: string; recoveryProfile?: { vendor: number; product: number }; selectedNode?: number;
+  selectedProfile?: string | null;
 }) {
   const { lang } = useI18n();
   const { message, modal } = AntdApp.useApp();
   const copy = useMemo(() => textFor(lang), [lang]);
   const inputRef = useRef<HTMLInputElement>(null);
   const transport = mode === "usb" ? "usb" : "hpm-can";
+  const selectedImu = mode === "selected-can" && selectedProfile === "hpm-bimu-v3";
   const [canFields, setCanFields] = useState({
     spec: recoverySpec ?? (navigator.userAgent.includes("Linux") ? "can0" : "gs_usb0"),
     unconfigured: false, node: "31", assignedNode: "31",
@@ -113,8 +115,8 @@ export function HpmDfuFlow({ onBusyChange, mode = "usb", recoveryToken, recovery
       message.success(copy.deviceRecognized);
       if (found.protocol_version === 2 && found.security_mode === "production_confidential") {
         await prepareLatest();
-      } else {
-        setOnlineError(found.protocol_version === 3 ? copy.v3LocalOnly : copy.developmentLocalOnly);
+      } else if (found.protocol_version !== 3) {
+        setOnlineError(copy.developmentLocalOnly);
       }
     } catch (caught) {
       setError(dfuError(caught));
@@ -217,9 +219,9 @@ export function HpmDfuFlow({ onBusyChange, mode = "usb", recoveryToken, recovery
               <Alert
                 type="info"
                 showIcon
-                message={transport === "hpm-can" ? copy.canCaptureHint : copy.bootloaderHint}
+                message={selectedImu ? copy.imuCaptureHint : transport === "hpm-can" ? copy.canCaptureHint : copy.bootloaderHint}
               />
-              {mode === "selected-can" && <Typography.Text>Node-ID {selectedNode} · {lang === "zh" ? "将重新核对已选设备的完整 0x1018；如已离线，请在开始等待后重新上电。" : "Revalidate the selected full 0x1018; power-cycle after waiting if offline."}</Typography.Text>}
+              {mode === "selected-can" && <Typography.Text>Node-ID {selectedNode}</Typography.Text>}
               {mode === "recovery-can" && (
                 <Space direction="vertical" className="dfu-stack">
                   <label>{copy.canInterface}<Input aria-label={copy.canInterface} value={canFields.spec} disabled={!!device || probing || busy}
@@ -245,7 +247,7 @@ export function HpmDfuFlow({ onBusyChange, mode = "usb", recoveryToken, recovery
                   ? copy.downloadingLatest
                   : probing
                     ? copy.probing
-                    : transport === "hpm-can" ? copy.captureCan : copy.probe}
+                    : selectedImu ? copy.captureImu : transport === "hpm-can" ? copy.captureCan : copy.probe}
               </Button>
               {device && <>
                 {device.protocol_version === 3 && <Alert type="success" showIcon message={copy.waitLatched} />}
@@ -278,6 +280,8 @@ export function HpmDfuFlow({ onBusyChange, mode = "usb", recoveryToken, recovery
                   message={copy.validationPassed}
                   description={copy.localStillValidated}
                 />
+              ) : device?.protocol_version === 3 ? (
+                <Alert type="info" showIcon message={device.security_mode === "open_plaintext" ? copy.openLocal : copy.v3LocalOnly} />
               ) : onlineError ? (
                 <Alert
                   type="warning"
@@ -296,7 +300,7 @@ export function HpmDfuFlow({ onBusyChange, mode = "usb", recoveryToken, recovery
                 <Alert
                   type="info"
                   showIcon
-                  message={copy.scanForLatest}
+                  message={transport === "hpm-can" ? copy.localAfterCapture : copy.scanForLatest}
                   description={copy.localStillValidated}
                 />
               )}
@@ -324,7 +328,7 @@ export function HpmDfuFlow({ onBusyChange, mode = "usb", recoveryToken, recovery
                   disabled={!device || busy || probing || fetchingLatest || validating}
                   onClick={chooseFile}
                 >
-                  {copy.chooseFile}
+                  {device?.protocol_version === 3 || transport === "hpm-can" ? copy.chooseOta : copy.chooseFile}
                 </Button>
                 {fileName && (
                   <Typography.Text className="dfu-panel__filename">
@@ -583,14 +587,19 @@ function textFor(lang: "en" | "zh") {
       lssAssign: "未配置节点：通过 LSS 分配地址",
       freeNode: "确认空闲的 Node-ID（会保存到 NVS）",
       optionalUid: "目标完整 UID（可选，32 位十六进制字符）",
+      captureImu: "连接 IMU Bootloader",
+      imuCaptureHint: "连接会暂停 IMU 数据输出。上位机核对所选节点的身份后，如应用仍在运行，会自动复位该节点一次并连接 Bootloader。请保持供电。",
       captureCan: "等待并捕获 CAN Bootloader",
       canCaptureHint: "先开始等待，再给目标上电。收到心跳后才发送 LSS／SDO；仅用 11 位 Classic CAN 帧。当前一次捕获一个目标。",
       waitLatched: "已捕获：保持等待，无需保活；断线或释放后也不会自行启动 APP。",
       releaseCapture: "释放连接",
       signedPlaintext: "明文 · P-256 签名",
-      enforced: "签名校验并强制执行 floor",
+      enforced: "强制执行防回滚下限",
       v3ArvCorrupt: "OTP floor 异常，拒绝写入",
-      v3LocalOnly: "V3 请选用签名 .hpmota 文件；当前没有对应的在线发布配置。加密 V3 尚未实现。",
+      localAfterCapture: "连接 Bootloader 后，请选择本地 .hpmota 文件。",
+      chooseOta: "选择本地 .hpmota",
+      openLocal: "此 OPEN 设备支持签名或无签名的明文 .hpmota 文件。请选择与硬件版本匹配的本地固件。",
+      v3LocalOnly: "请选择与设备匹配的本地签名 .hpmota 文件。",
       v3ConfirmBody: "将重新核对 UID、产品和安全状态，然后执行 PREPARE → WRITE → COMMIT → JUMP。捕获状态无需保活；提交和跳转期间请等待应答。",
       closeBlocked: "升级命令正在执行。请先等待当前命令结束并取消升级，再关闭窗口。",
       deviceStep: "1 · 识别设备",
@@ -688,14 +697,19 @@ function textFor(lang: "en" | "zh") {
     lssAssign: "Unconfigured node: assign an address using LSS",
     freeNode: "Confirmed free Node-ID (saved to NVS)",
     optionalUid: "Full target UID (optional, 32 hex characters)",
+    captureImu: "Connect IMU bootloader",
+    imuCaptureHint: "Connecting interrupts IMU data. After checking the selected node’s identity, the updater resets that node once if its application is running, then connects to the bootloader. Keep power connected.",
     captureCan: "Wait for CAN Bootloader",
     canCaptureHint: "Start waiting before powering on the target. Send LSS/SDO only after its heartbeat; 11-bit Classic CAN only. Captures one target at a time.",
     waitLatched: "Captured: waiting without keepalives. Disconnecting or releasing does not start the APP.",
     releaseCapture: "Release connection",
     signedPlaintext: "Plaintext · P-256 signed",
-    enforced: "signature verified; floor enforced",
+    enforced: "rollback floor enforced",
     v3ArvCorrupt: "Corrupt OTP floor; writing is blocked",
-    v3LocalOnly: "Select a signed V3 .hpmota file; no matching online release profile is configured. Encrypted V3 is not implemented.",
+    localAfterCapture: "Connect the bootloader to select a local .hpmota file.",
+    chooseOta: "Choose local .hpmota",
+    openLocal: "This OPEN device accepts signed or unsigned plaintext .hpmota files. Choose local firmware for this hardware version.",
+    v3LocalOnly: "Select a signed local .hpmota file for this device.",
     v3ConfirmBody: "Revalidate UID, product and security state, then PREPARE → WRITE → COMMIT → JUMP. Captured devices need no keepalives. Wait for commit and jump acknowledgements.",
     closeBlocked:
       "A firmware command is in progress. Wait for it, cancel safely, then close the window.",

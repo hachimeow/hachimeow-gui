@@ -1589,7 +1589,7 @@ async fn classify_target(
             Some(crate::hpm_can_profiles::profile(identity.product_code()).to_owned()),
             Some(crate::hpm_can_profiles::name(identity.product_code())),
             if valid {
-                "Known HPM V3 target; select it to capture before choosing a signed package"
+                "Select this HPM V3 device to connect its bootloader and choose a local .hpmota file"
             } else {
                 "Incomplete HPM identity"
             }

@@ -33,8 +33,9 @@ export function hpmCanCaptureOptions(fields: HpmCanCaptureFields) {
     spec,
     nodeId: fields.unconfigured ? null : node(fields.node, false),
     assignNodeId: fields.unconfigured ? node(fields.assignedNode, true) : null,
-    vendor: fields.unconfigured ? word(fields.vendor) : 0,
-    product: fields.unconfigured ? word(fields.product) : 0,
+    // Recovery authorizes the exact model even when no LSS assignment is needed.
+    vendor: word(fields.vendor),
+    product: word(fields.product),
     uid: uid || null,
   };
 }

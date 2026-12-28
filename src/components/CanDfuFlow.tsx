@@ -453,7 +453,7 @@ export function CanDfuFlow({
         </Space>
       </Card>
 
-      {selected?.backend === "hpm_can_v3" && <div className="dfu-card--run"><HpmDfuFlow key={selected.node_id} mode="selected-can" selectedNode={selected.node_id} onBusyChange={setHpmBusy} /></div>}
+      {selected?.backend === "hpm_can_v3" && <div className="dfu-card--run"><HpmDfuFlow key={selected.node_id} mode="selected-can" selectedNode={selected.node_id} selectedProfile={selected.profile_id} onBusyChange={setHpmBusy} /></div>}
       {hasEnabledTarget && selected?.backend !== "hpm_can_v3" && (
         <>
           <Card
@@ -675,7 +675,7 @@ function DeviceCard({
           </Descriptions.Item>
           <Descriptions.Item label={copy.revisions}>
             SW {device.software_revision_hex} · HW{" "}
-            {device.hardware_version_hex ?? copy.notRead}
+            {device.hardware_version_hex ?? (device.backend === "hpm_can_v3" ? copy.readOnCapture : copy.notRead)}
           </Descriptions.Item>
         </Descriptions>
         {isReservedCanNode(device.node_id) ? <Alert type="error" showIcon message={device.reason} /> : <Typography.Text type="secondary">{device.reason}</Typography.Text>}
@@ -935,7 +935,7 @@ function textFor(lang: Lang) {
         "只被动收集心跳节点，再严格读取完整 0x1018。未知产品不会读取升级私有对象，也不会收到任何 SDO 写入。",
       profileStatus: "CAN 后端按完整设备身份自动选择",
       profileStatusDetail:
-        "完整 0x1018 与本地已知产品匹配后自动选择 HPM V3、STM32 或 Motor IAP 后端；分别使用 .hpmota/3、.meowpkg 或 IMG。未知设备不支持操作，Node-ID 100/101 禁止升级。",
+        "完整 0x1018 与本地已知产品匹配后自动选择 HPM V3、STM32 或 Motor IAP 后端；分别使用 .hpmota、.meowpkg 或 IMG。未知设备不支持操作，Node-ID 100/101 禁止升级。",
       discover: "发现设备",
       discovering: "监听心跳…",
       noHeartbeat: "监听窗口内没有发现 CANopen 心跳节点。",
@@ -1011,6 +1011,7 @@ function textFor(lang: Lang) {
       profileLabel: "身份 profile",
       serial: "Serial",
       revisions: "版本",
+      readOnCapture: "连接 Bootloader 后读取",
       notRead: "未读取（未授权产品）",
       select: "选择设备",
       selected: "已选择",
@@ -1080,7 +1081,7 @@ function textFor(lang: Lang) {
       "The updater passively collects heartbeat nodes, then reads the complete 0x1018 identity strictly. An unknown product receives no proprietary-update reads and no SDO write.",
     profileStatus: "The complete device identity selects the CAN backend",
     profileStatusDetail:
-      "A complete 0x1018 matched to a known local product selects HPM V3 (.hpmota/3), STM32 (.meowpkg) or Motor IAP (IMG). Unknown devices remain locked; Node-IDs 100/101 cannot be updated.",
+      "A complete 0x1018 matched to a known local product selects HPM V3 (.hpmota), STM32 (.meowpkg) or Motor IAP (IMG). Unknown devices remain locked; Node-IDs 100/101 cannot be updated.",
     discover: "Discover devices",
     discovering: "Listening for heartbeats…",
     noHeartbeat: "No CANopen heartbeat node appeared during the discovery window.",
@@ -1162,6 +1163,7 @@ function textFor(lang: Lang) {
     profileLabel: "Identity profile",
     serial: "Serial",
     revisions: "Revisions",
+    readOnCapture: "read on bootloader connection",
     notRead: "not read (unauthorized product)",
     select: "Select device",
     selected: "Selected",

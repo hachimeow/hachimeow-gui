@@ -4,7 +4,11 @@ GUI 的 USB 页面同时支持旧 gs_can USB v2 和 HPM V3（制品修订3/4）�
 
 ## 捕获与等待
 
-先点击等待，再给下位机上电／复位。USB 最长等待 30 秒，只接受唯一匹配的 vendor bulk 设备；连接多台 USB 目标时明确报错。CAN 等目标 `700+Node-ID` 心跳后才发只读探测，不会在无人 ACK 时预先灌入升级帧。适配器须保持正常 ACK，不能设 silent。
+底盘 IMU（bimu）在 1 Mbit/s Classic CAN 上可直接从应用进入升级。依次点击「发现设备」「选择设备」「连接 IMU Bootloader」。发现和选择阶段只读。连接时，上位机收到所选节点的心跳并复核身份。如果应用仍在运行，上位机会向该节点发送一次 NMT Reset Node（CAN ID 0，数据为 0x81 和所选 Node-ID），期间 IMU 数据会中断。请保持供电。
+
+应用的 `0x1018:03` 为 `0`，V3 Bootloader 为 `0x0200`。复位后上位机会等待该节点新的心跳，再读完整身份。厂商、产品和序列号必须保持一致，且只有确认进入 V3 后才能访问 `0x2110`。已经处于 Bootloader 的设备无需复位。连接后选择本地 `.hpmota`，确认升级才会写入固件。OPEN 设备可使用符合其硬件版本的无签名明文 format4 包。
+
+USB 或故障恢复模式请先点击等待，再给下位机上电或复位。USB 最长等待 30 秒，只接受唯一匹配的 vendor bulk 设备；连接多台 USB 目标时明确报错。CAN 等目标 `700+Node-ID` 心跳后才发只读探测，不会在无人 ACK 时预先灌入升级帧。适配器须保持正常 ACK，不能设 silent。
 
 正常入口从发现列表选择已有地址的 HPM。故障恢复模式确认 HPM 型号后，填写已有 Node-ID；未配置时勾选 LSS，填写已知 Vendor/Product 和确认空闲的分配 ID（1..127，排除 100/101）；EVK3 Product为`0x45564B33`，底盘IMU bimu为`0x62696D75`，故障恢复须明确选择对应图文卡片，不能互相代用。可填写完整 UID 进一步约束目标。LSS 仅匹配已知 vendor/product/revision，逐位扫描 serial，Configure／Store 后等新地址 boot-up，再进行 SDO INFO／CLAIM。目前一次捕获一个目标；不承诺多节点批量升级。
 

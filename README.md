@@ -354,7 +354,10 @@ bus with the right settings:
   unavailable. A separate Recovery button requires an explicit pictured device
   family and exact model selection before LSS or active IAP probing. Native
   checks reject Node-IDs 100/101 in control, settings assignments and upgrades.
-  HPM V3 uses local signed `.hpmota/3`; STM32 and Motor paths retain their
+  For bimu, **Connect IMU bootloader** verifies the selected node and restarts
+  it once if the application is running. IMU data pauses until the application
+  starts again. HPM V3 uses local `.hpmota` packages for the device's layout
+  and security mode. STM32 and Motor paths retain their
   identity-bound online/native package policies and required calibration backups.
   USB keeps exact `0x0100 → gcan` legacy `.hpmota/2` / development `.bin`
   compatibility alongside V3. An upgrade ACK does not prove application health.

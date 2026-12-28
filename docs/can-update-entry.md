@@ -7,10 +7,10 @@ CAN 页面统一处理 HPM V3、STM32 CANopen DFU 和 Motor IAP。默认只监�
 1. 选择接口，默认已验证的 Classic CAN 1 Mbit/s。
 2. 点击发现；候选来自心跳，身份读取失败、未知型号、未配置身份和保留 ID 均明确显示并禁用。
 3. 选中已知设备，由本地产品表选择对应后端。
-4. STM32／Motor IAP 保留各自身份绑定的在线发布和严格本地文件路径；HPM V3 使用签名 `.hpmota/3`，选择后通过原生发现快照捕获。
-5. 写入前重新核对身份。HPM 在新连接上先读完整 1018，与发现快照逐字段比较，再检查 INFO 的产品与 UID-hash serial；通过后才 CLAIM。
+4. STM32 和 Motor IAP 保留各自身份绑定的在线发布和本地文件路径。HPM V3 选择设备后连接 Bootloader，再选择兼容的本地 `.hpmota`。
+5. HPM 在新连接上复核完整 `0x1018`。只有底盘 IMU 允许同一节点、厂商、产品和序列号的应用与 Bootloader 两种 revision 互换。上位机只在用户点击「连接 IMU Bootloader」且确认应用正在运行后定向复位一次。收到新心跳并复核 Bootloader 身份后，检查 INFO 产品与 UID 派生的序列号，再发 CLAIM。详见 [HPM V3 升级](hpm-v3-update.md)。
 
-HPM 当前登记 `6865786D/45564B33`（HPM5300EVK）。IMU 产品编码、公钥／BSP 完成后才添加正式产品。HPM 的 CLAIM 后 RAM 锁存、无周期保活、RELEASE 不自动启动逻辑保持。USB 入口仍支持精确 0100→gcan legacy profile 和独立 V3 signed package。
+HPM 已登记 HPM5300EVK（`6865786D/45564B33`）和底盘九轴 IMU（`6865786D/62696D75`）。HPM 的 CLAIM 后 RAM 锁存、无周期保活、RELEASE 不自动启动逻辑保持。USB 入口仍支持精确 0100→gcan legacy profile 和独立 V3 signed package。
 
 ## 故障恢复
 

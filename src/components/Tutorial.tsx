@@ -234,22 +234,22 @@ const DFU_SLIDES: Slide[] = [
   {
     title: { en: "1 · Choose transport", zh: "1 · 选择传输方式" },
     body: {
-      en: "For the current HPM product, enter USB Bootloader mode and select USB. CAN reads a complete 0x1018 identity before an exact local profile can enable any update backend; HPM over CAN remains disabled.",
-      zh: "当前 HPM 产品请进入 USB Bootloader 并选择 USB。CAN 必须先读完 0x1018，并命中精确本地 profile 后才可能启用升级后端；HPM CAN 仍保持禁用。",
+      en: "For a chassis IMU, discover and select it on Classic CAN at 1 Mbit/s. Connect IMU bootloader checks the identity and restarts the selected IMU if its application is running. This interrupts sensor data.",
+      zh: "底盘 IMU 使用 1 Mbit/s Classic CAN。发现并选择设备，再点击「连接 IMU Bootloader」。上位机会核对身份并在应用运行时自动复位所选 IMU，期间传感器数据会中断。",
     },
   },
   {
     title: { en: "2 · Validate firmware", zh: "2 · 校验固件" },
     body: {
-      en: "Scanning the exact protected USB profile automatically fetches its fixed-path R2 release and runs the same strict native validation as a local file. Development USB devices remain local-bin only, and manual selection never bypasses validation.",
-      zh: "扫描命中精确的受保护 USB profile 后，会从固定 R2 路径自动获取固件，并执行与手选文件完全相同的严格原生校验。开发模式 USB 仍只使用本地 bin；手选不会绕过校验。",
+      en: "For HPM V3, choose a local .hpmota file matching the product, hardware version and security mode. Protected legacy gs_can USB devices fetch their release automatically.",
+      zh: "HPM V3 请选择匹配产品、硬件版本和安全模式的本地 .hpmota 文件。受保护的旧版 gs_can USB 设备会自动获取固件。",
     },
   },
   {
     title: { en: "3 · Upgrade and check", zh: "3 · 升级并检查" },
     body: {
-      en: "Keep power connected during USB update. USB cannot prove application health, so check the HPM device's actual function afterward. This build does not start an STM32 CAN write.",
-      zh: "USB 升级期间请保持供电。USB 无法证明 APP 健康，因此结束后还需检查 HPM 设备的实际功能。此构建不会启动 STM32 CAN 写入。",
+      en: "Keep power connected until the update completes. Check that the device starts and sensor data resumes afterward.",
+      zh: "升级期间请保持供电。升级结束后请确认设备正常启动，传感器数据恢复更新。",
     },
   },
 ];

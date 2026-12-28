@@ -23,5 +23,10 @@ test("capture rejects invalid interface, address, and truncated target UID", () 
 test("recovery uses the explicitly selected product instead of the EVK default", () => {
   const identity=hpmRecoveryIdentity({vendor:0x6865786d,product:0x62696d75});
   assert.equal(identity.product,"0x62696D75");
-  assert.equal(hpmCanCaptureOptions({...fields,...identity,unconfigured:true}).product,0x62696d75);
+  for (const unconfigured of [false, true]) {
+    const options = hpmCanCaptureOptions({ ...fields, ...identity, unconfigured });
+    assert.equal(options.vendor, 0x6865786d);
+    assert.equal(options.product, 0x62696d75);
+    assert.equal(options.assignNodeId, unconfigured ? 32 : null);
+  }
 });

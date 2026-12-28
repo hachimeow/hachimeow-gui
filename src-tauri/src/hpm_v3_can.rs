@@ -4,6 +4,7 @@ use can_transport::{
     CanBus, CanCapabilities, CanFilter, CanFrame, CanId, CanIoError, CanRx, FrameKind,
 };
 use canopen_sdo::asynch::{download_bytes, upload_bytes};
+use hexmeow_stm32_can_dfu::{observe_identity, CanBusSdo, IdentitySnapshot};
 use hpm_usb_dfu::{v3, DfuError};
 use sha2::{Digest, Sha256};
 use std::sync::{
@@ -265,6 +266,129 @@ async fn assign(
     Ok(serial)
 }
 
+const BIMU_APP: u32 = 0;
+const V3_REVISION: u32 = v3::VERSION as u32;
+
+fn check_cancel(cancel: &AtomicBool) -> hpm_usb_dfu::Result<()> {
+    if cancel.load(Ordering::SeqCst) {
+        return Err(failure("CAN capture cancelled"));
+    }
+    Ok(())
+}
+
+async fn heartbeat(
+    rx: &mut dyn CanRx,
+    node: Option<u8>,
+    end: Instant,
+    cancel: &AtomicBool,
+    timeout_message: &str,
+) -> hpm_usb_dfu::Result<u8> {
+    loop {
+        check_cancel(cancel)?;
+        let now = Instant::now();
+        if now >= end {
+            return Err(failure(timeout_message));
+        }
+        let until = end.min(now + Duration::from_millis(100));
+        let f = match tokio::time::timeout_at(until.into(), rx.recv()).await {
+            Err(_) => continue,
+            Ok(r) => r.map_err(|e| failure(e.to_string()))?,
+        };
+        let CanId::Standard(cob @ 0x700..=0x77f) = f.id() else {
+            continue;
+        };
+        if !matches!(f.data(), [0 | 4 | 5 | 127]) {
+            continue;
+        }
+        let nid = (cob & 127) as u8;
+        if nid != 0 {
+            crate::can_node_policy::check(nid).map_err(failure)?;
+        }
+        if node.is_none_or(|n| n == nid) {
+            return Ok(nid);
+        }
+    }
+}
+
+// The IMU application and its V3 bootloader share a physical identity, but
+// publish different 0x1018:03 values. No other revision change is qualified.
+fn same_target(previous: IdentitySnapshot, current: IdentitySnapshot) -> bool {
+    previous == current
+        || (previous.vendor_id() == current.vendor_id()
+            && previous.product_code() == crate::hpm_can_profiles::BIMU_PRODUCT
+            && previous.product_code() == current.product_code()
+            && previous.serial_number() == current.serial_number()
+            && matches!(
+                (previous.revision_number(), current.revision_number()),
+                (BIMU_APP, V3_REVISION) | (V3_REVISION, BIMU_APP)
+            ))
+}
+
+async fn boot_identity(
+    bus: &dyn CanBus,
+    node: u8,
+    selected: Option<IdentitySnapshot>,
+    recovery: (u32, u32),
+    end: Instant,
+    cancel: &AtomicBool,
+) -> hpm_usb_dfu::Result<IdentitySnapshot> {
+    use crate::hpm_can_profiles::{known, BIMU_PRODUCT};
+    crate::can_node_policy::check(node).map_err(failure)?;
+    let mut expected = selected;
+    let mut waiting = false;
+    loop {
+        check_cancel(cancel)?;
+        let id = tokio::time::timeout_at(
+            end.into(),
+            observe_identity(&CanBusSdo::new(bus), node, Duration::from_millis(750)),
+        )
+        .await
+        .map_err(|_| failure("CAN identity deadline expired"))?
+        .map_err(|e| failure(e.to_string()))?;
+        let profile = (id.vendor_id(), id.product_code());
+        if !known(profile.0, profile.1) || (selected.is_none() && profile != recovery) {
+            return Err(failure("unknown or mismatched HPM model at 0x1018"));
+        }
+        if expected.is_some_and(|previous| !same_target(previous, id)) {
+            return Err(failure("HPM identity changed since discovery or reset"));
+        }
+        if id.product_code() != BIMU_PRODUCT {
+            return Ok(id);
+        }
+        if matches!(id.serial_number(), 0 | u32::MAX) {
+            return Err(failure("invalid IMU serial number"));
+        }
+        match id.revision_number() {
+            V3_REVISION => return Ok(id),
+            BIMU_APP => {}
+            _ => return Err(failure("unsupported IMU revision at 0x1018:03")),
+        }
+
+        // Only explicit capture of a previously discovered IMU may reset it.
+        // Recovery waits for a manual power cycle. Never probe the APP's 0x2110.
+        if !waiting && selected.is_some() {
+            check_cancel(cancel)?;
+            send(bus, 0, &[0x81, node], end).await?;
+        }
+        waiting = true;
+        expected = Some(id);
+        // A fresh subscription excludes heartbeats queued before Reset Node.
+        // Some boards announce only pre-operational (0x7f), without boot-up.
+        let mut rx = bus
+            .subscribe(CanFilter::standard(0x700, 0x780))
+            .await
+            .map_err(|e| failure(e.to_string()))?;
+        heartbeat(
+            rx.as_mut(),
+            Some(node),
+            end,
+            cancel,
+            "IMU bootloader did not appear. Check power and the 1 Mbit/s CAN link, then retry.",
+        )
+        .await?;
+    }
+}
+
 pub async fn capture(
     bus: Arc<dyn CanBus>,
     node: Option<u8>,
@@ -273,7 +397,7 @@ pub async fn capture(
     product: u32,
     uid: Option<[u8; 16]>,
     cancel: Arc<AtomicBool>,
-    expected_identity: Option<hexmeow_stm32_can_dfu::IdentitySnapshot>,
+    expected_identity: Option<IdentitySnapshot>,
 ) -> hpm_usb_dfu::Result<v3::Session> {
     if node.is_some_and(|v| crate::can_node_policy::check(v).is_err()) {
         return Err(failure("invalid Node-ID"));
@@ -288,84 +412,43 @@ pub async fn capture(
         .subscribe(CanFilter::standard(0x700, 0x780))
         .await
         .map_err(|e| failure(e.to_string()))?;
-    let mut expected_serial = None;
-    let chosen = loop {
-        if cancel.load(Ordering::SeqCst) {
-            return Err(failure("CAN capture cancelled"));
-        }
-        let until = std::cmp::min(end, Instant::now() + Duration::from_millis(100));
-        let f =
-            match tokio::time::timeout_at(tokio::time::Instant::from_std(until), hb.recv()).await {
-                Err(_) if Instant::now() < end => continue,
-                Err(_) => {
-                    return Err(failure(
-                        "no target heartbeat; power on/reset after starting capture",
-                    ))
-                }
-                Ok(Err(e)) => return Err(failure(e.to_string())),
-                Ok(Ok(f)) => f,
-            };
-        let CanId::Standard(cob) = f.id() else {
-            continue;
-        };
-        if f.data().len() != 1 || ![0, 4, 5, 127].contains(&f.data()[0]) {
-            continue;
-        }
-        let nid = (cob & 127) as u8;
-        if crate::can_node_policy::RESERVED.contains(&nid) {
-            return Err(failure(crate::can_node_policy::check(nid).unwrap_err()));
-        }
-        if node.is_some_and(|n| n != nid) {
-            continue;
-        }
-        announced.store(true, Ordering::SeqCst);
-        if nid == 0 {
-            let allocated = assign_id.ok_or_else(|| {
-                failure("unconfigured device announced 0x700; select a free LSS Node-ID")
-            })?;
-            expected_serial =
-                Some(assign(bus.as_ref(), allocated, vendor, product, uid, end, &cancel).await?);
-            loop {
-                if cancel.load(Ordering::SeqCst) {
-                    return Err(failure("CAN capture cancelled"));
-                }
-                let until = std::cmp::min(end, Instant::now() + Duration::from_millis(100));
-                let f =
-                    match tokio::time::timeout_at(tokio::time::Instant::from_std(until), hb.recv())
-                        .await
-                    {
-                        Err(_) if Instant::now() < end => continue,
-                        Err(_) => return Err(failure("no heartbeat at saved LSS Node-ID")),
-                        Ok(Err(e)) => return Err(failure(e.to_string())),
-                        Ok(Ok(f)) => f,
-                    };
-                if f.id() == CanId::Standard(0x700 + allocated as u16) && f.data().len() == 1 {
-                    break;
-                }
-            }
-            break allocated;
-        }
-        break nid;
-    };
-    use hexmeow_stm32_can_dfu::{observe_identity, CanBusSdo};
-    crate::can_node_policy::check(chosen).map_err(failure)?;
-    let identity = observe_identity(
-        &CanBusSdo::new(bus.as_ref()),
-        chosen,
-        Duration::from_millis(750),
+    let nid = heartbeat(
+        hb.as_mut(),
+        node,
+        end,
+        &cancel,
+        "no target heartbeat; power on/reset after starting capture",
     )
-    .await
-    .map_err(|e| failure(e.to_string()))?;
-    if !crate::hpm_can_profiles::known(identity.vendor_id(), identity.product_code()) {
-        return Err(failure(
-            "unknown 0x1018 identity; no HPM mailbox or CLAIM was sent",
-        ));
-    }
-    if expected_identity.is_some_and(|expected| expected != identity) {
-        return Err(failure(
-            "complete 0x1018 changed after discovery; no CLAIM was sent",
-        ));
-    }
+    .await?;
+    announced.store(true, Ordering::SeqCst);
+    let (chosen, expected_serial) = if nid == 0 {
+        let allocated = assign_id.ok_or_else(|| {
+            failure("unconfigured device announced 0x700; select a free LSS Node-ID")
+        })?;
+        let serial = assign(bus.as_ref(), allocated, vendor, product, uid, end, &cancel).await?;
+        heartbeat(
+            hb.as_mut(),
+            Some(allocated),
+            end,
+            &cancel,
+            "no heartbeat at saved LSS Node-ID",
+        )
+        .await?;
+        (allocated, Some(serial))
+    } else {
+        (nid, None)
+    };
+    drop(hb);
+    let identity = boot_identity(
+        bus.as_ref(),
+        chosen,
+        expected_identity,
+        (vendor, product),
+        end,
+        &cancel,
+    )
+    .await?;
+    check_cancel(&cancel)?;
     let runtime = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
         let mut mailbox = Mailbox {
@@ -394,6 +477,7 @@ pub async fn capture(
         }) {
             return Err(failure("LSS serial/full UID mismatch"));
         }
+        check_cancel(&cancel)?;
         v3::Session::claim(Box::new(mailbox), info, end)
     })
     .await
@@ -413,6 +497,10 @@ mod tests {
         expected: usize,
         identity_vendor: Option<u32>,
         identity_serial: u32,
+        identity_product: Option<u32>,
+        revision: Option<u32>,
+        heartbeat_revisions: std::collections::VecDeque<u32>,
+        serial_after_reset: Option<u32>,
         heartbeat_node: Option<u8>,
     }
     #[derive(Default)]
@@ -438,6 +526,13 @@ mod tests {
             s.sent.push(f);
             let d = f.data();
             let mut reply = [0; 8];
+            if f.id() == CanId::Standard(0) {
+                assert_eq!(d, &[0x81, 31]);
+                if let Some(serial) = s.serial_after_reset {
+                    s.identity_serial = serial;
+                }
+                return Ok(());
+            }
             if let Some(vendor) = s.identity_vendor {
                 assert_eq!(
                     d[0], 0x40,
@@ -457,8 +552,10 @@ mod tests {
                 let value = match d[3] {
                     0 => 4,
                     1 => vendor,
-                    2 => crate::hpm_can_profiles::EVK_PRODUCT,
-                    3 => 0x0200,
+                    2 => s
+                        .identity_product
+                        .unwrap_or(crate::hpm_can_profiles::EVK_PRODUCT),
+                    3 => s.revision.unwrap_or(V3_REVISION),
                     _ => s.identity_serial,
                 };
                 reply[4..8].copy_from_slice(&value.to_le_bytes());
@@ -492,6 +589,10 @@ mod tests {
             )
             .unwrap();
             if filter.matches(&hb) {
+                let mut s = self.0.lock().unwrap();
+                if let Some(revision) = s.heartbeat_revisions.pop_front() {
+                    s.revision = Some(revision);
+                }
                 tx.send(hb).unwrap();
             }
             self.0.lock().unwrap().subscribers.push(tx);
@@ -504,6 +605,137 @@ mod tests {
             }
         }
     }
+    async fn selected_imu() -> (Bus, IdentitySnapshot) {
+        let bus = Bus::default();
+        {
+            let mut s = bus.0.lock().unwrap();
+            s.identity_vendor = Some(crate::hpm_can_profiles::VENDOR);
+            s.identity_product = Some(crate::hpm_can_profiles::BIMU_PRODUCT);
+            s.identity_serial = 123;
+            s.revision = Some(BIMU_APP);
+        }
+        let id = observe_identity(&CanBusSdo::new(&bus), 31, Duration::from_secs(1))
+            .await
+            .unwrap();
+        bus.0.lock().unwrap().sent.clear();
+        (bus, id)
+    }
+
+    async fn identify(
+        bus: &Bus,
+        selected: Option<IdentitySnapshot>,
+    ) -> hpm_usb_dfu::Result<IdentitySnapshot> {
+        boot_identity(
+            bus,
+            31,
+            selected,
+            (
+                crate::hpm_can_profiles::VENDOR,
+                crate::hpm_can_profiles::BIMU_PRODUCT,
+            ),
+            Instant::now() + Duration::from_secs(1),
+            &AtomicBool::new(false),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn selected_imu_resets_once_and_waits_for_v3_even_with_an_app_heartbeat() {
+        let (bus, app) = selected_imu().await;
+        bus.0.lock().unwrap().heartbeat_revisions = [BIMU_APP, V3_REVISION].into();
+        let bl = identify(&bus, Some(app)).await.unwrap();
+        assert_eq!(bl.revision_number(), V3_REVISION);
+        let s = bus.0.lock().unwrap();
+        assert_eq!(s.sent.len(), 5 + 1 + 5 + 5);
+        assert_eq!(s.sent[5].id(), CanId::Standard(0));
+        assert_eq!(s.sent[5].data(), &[0x81, 31]);
+        assert!(s.sent.iter().all(classic));
+    }
+
+    #[tokio::test]
+    async fn bimu_already_in_bootloader_needs_no_reset_even_if_discovered_as_app() {
+        let (bus, app) = selected_imu().await;
+        bus.0.lock().unwrap().revision = Some(V3_REVISION);
+        let bl = identify(&bus, Some(app)).await.unwrap();
+        assert_eq!(identify(&bus, Some(bl)).await.unwrap(), bl);
+        assert_eq!(bus.0.lock().unwrap().sent.len(), 10);
+        // The initial capture window can also expire while the user selects the IMU.
+        bus.0.lock().unwrap().revision = Some(BIMU_APP);
+        bus.0
+            .lock()
+            .unwrap()
+            .heartbeat_revisions
+            .push_back(V3_REVISION);
+        assert_eq!(identify(&bus, Some(bl)).await.unwrap(), bl);
+    }
+
+    #[tokio::test]
+    async fn wrong_identity_never_receives_reset_or_mailbox() {
+        for (product, serial, revision) in [
+            (crate::hpm_can_profiles::EVK_PRODUCT, 123, V3_REVISION),
+            (crate::hpm_can_profiles::BIMU_PRODUCT, 456, BIMU_APP),
+            (crate::hpm_can_profiles::BIMU_PRODUCT, 123, 0x100),
+        ] {
+            let (bus, app) = selected_imu().await;
+            {
+                let mut s = bus.0.lock().unwrap();
+                s.identity_product = Some(product);
+                s.identity_serial = serial;
+                s.revision = Some(revision);
+            }
+            assert!(identify(&bus, Some(app)).await.is_err());
+            assert_eq!(bus.0.lock().unwrap().sent.len(), 5);
+        }
+    }
+
+    #[tokio::test]
+    async fn swapped_imu_after_reset_blocks_mailbox() {
+        let (bus, app) = selected_imu().await;
+        {
+            let mut s = bus.0.lock().unwrap();
+            s.heartbeat_revisions.push_back(V3_REVISION);
+            s.serial_after_reset = Some(456);
+        }
+        assert!(identify(&bus, Some(app)).await.is_err());
+        assert_eq!(bus.0.lock().unwrap().sent.len(), 11);
+    }
+
+    #[tokio::test]
+    async fn recovery_checks_configured_model_and_never_resets_the_app() {
+        let (bus, _) = selected_imu().await;
+        bus.0
+            .lock()
+            .unwrap()
+            .heartbeat_revisions
+            .push_back(V3_REVISION);
+        assert_eq!(
+            identify(&bus, None).await.unwrap().revision_number(),
+            V3_REVISION
+        );
+        assert_eq!(bus.0.lock().unwrap().sent.len(), 10);
+        bus.0.lock().unwrap().identity_product = Some(crate::hpm_can_profiles::EVK_PRODUCT);
+        assert!(identify(&bus, None).await.is_err());
+        assert_eq!(bus.0.lock().unwrap().sent.len(), 15);
+    }
+
+    #[tokio::test]
+    async fn no_second_reset_if_the_imu_never_returns() {
+        let (bus, app) = selected_imu().await;
+        bus.0.lock().unwrap().heartbeat_node = Some(32);
+        let err = boot_identity(
+            &bus,
+            31,
+            Some(app),
+            (0, 0),
+            Instant::now() + Duration::from_millis(100),
+            &AtomicBool::new(false),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("bootloader did not appear"));
+        assert_eq!(bus.0.lock().unwrap().sent.len(), 6);
+    }
+
     #[tokio::test]
     async fn unknown_identity_receives_only_five_standard_identity_reads() {
         let bus = Arc::new(Bus::default());
@@ -529,7 +761,6 @@ mod tests {
     }
     #[tokio::test]
     async fn discovery_identity_change_prevents_mailbox_and_claim() {
-        use hexmeow_stm32_can_dfu::{observe_identity, CanBusSdo};
         let bus = Arc::new(Bus::default());
         {
             let mut s = bus.0.lock().unwrap();
@@ -667,7 +898,10 @@ mod tests {
             .ok()
             .map(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).unwrap())
             .unwrap_or(crate::hpm_can_profiles::EVK_PRODUCT);
-        assert!(crate::hpm_can_profiles::known(crate::hpm_can_profiles::VENDOR, product));
+        assert!(crate::hpm_can_profiles::known(
+            crate::hpm_can_profiles::VENDOR,
+            product
+        ));
         let uid = std::env::var("HPM_V3_LIVE_UID")
             .ok()
             .map(|s| <[u8; 16]>::try_from(hex::decode(s).unwrap()).unwrap());
