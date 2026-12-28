@@ -5,6 +5,7 @@ export interface HpmDfuDevice {
   transport: "usb" | "can";
   node_id: number | null;
   capabilities: number;
+  online_available: boolean;
   uid: string;
   chip_family_id: number;
   chip_family_id_hex: string;
@@ -208,7 +209,7 @@ export const hpmDfuApi = {
   prepare: (bytes: Uint8Array) =>
     invoke<HpmDfuPrepared>("hpm_dfu_prepare", bytes),
 
-  // The Rust session owns the exact authorized 0x0100/gcan identity and fixed
+  // The Rust session owns the authorized gs_can or bimu identity and fixed
   // HTTPS path. The WebView supplies neither a URL nor release identity.
   prepareLatest: () => invoke<HpmDfuPrepared>("hpm_dfu_prepare_latest"),
 

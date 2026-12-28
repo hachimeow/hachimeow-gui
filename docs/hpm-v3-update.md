@@ -6,7 +6,11 @@ GUI 的 USB 页面同时支持旧 gs_can USB v2 和 HPM V3（制品修订3/4）�
 
 底盘 IMU（bimu）在 1 Mbit/s Classic CAN 上可直接从应用进入升级。依次点击「发现设备」「选择设备」「连接 IMU Bootloader」。发现和选择阶段只读。连接时，上位机收到所选节点的心跳并复核身份。如果应用仍在运行，上位机会向该节点发送一次 NMT Reset Node（CAN ID 0，数据为 0x81 和所选 Node-ID），期间 IMU 数据会中断。请保持供电。
 
-应用的 `0x1018:03` 为 `0`，V3 Bootloader 为 `0x0200`。复位后上位机会等待该节点新的心跳，再读完整身份。厂商、产品和序列号必须保持一致，且只有确认进入 V3 后才能访问 `0x2110`。已经处于 Bootloader 的设备无需复位。连接后选择本地 `.hpmota`，确认升级才会写入固件。OPEN 设备可使用符合其硬件版本的无签名明文 format4 包。
+应用的 `0x1018:03` 为 `0`，V3 Bootloader 为 `0x0200`。复位后上位机会等待该节点新的心跳，再读完整身份。厂商、产品和序列号必须保持一致，且只有确认进入 V3 后才能访问 `0x2110`。已经处于 Bootloader 的设备无需复位。只有手动确认升级后才会写入固件。
+
+完全 OPEN 的 bimu PCB 1.1（硬件版本有效且为 `0x00010001`，支持明文 format4）在捕获后自动获取最新稳定版。上位机使用固定的 `hpm-bimu-v3` 发布配置，从 [stable 清单](https://downloads.hexmeow.com/dfu/v1/releases/6865786d/62696d75/latest.json) 核对来源、产品、长度和 SHA-256。下载后通过原会话重读 GET_INFO，再按设备的硬件范围、安全模式和防回滚下限校验固件。发布版本仅用于展示。OPEN 设备允许无签名明文包，界面会单独标明签名状态。
+
+在线获取失败时可点击「重新获取最新固件」，也可手选兼容的本地 `.hpmota`。其他 V3 设备保留本地文件流程。
 
 USB 或故障恢复模式请先点击等待，再给下位机上电或复位。USB 最长等待 30 秒，只接受唯一匹配的 vendor bulk 设备；连接多台 USB 目标时明确报错。CAN 等目标 `700+Node-ID` 心跳后才发只读探测，不会在无人 ACK 时预先灌入升级帧。适配器须保持正常 ACK，不能设 silent。
 
@@ -22,9 +26,9 @@ GUI 持有捕获所用原生 session／USB interface／CAN lease；选择文件�
 - V3的`bl_version==0x0200`从INFO读取实际Product、UID、capabilities、安全模式与布局，不按版本猜产品。
 - 兼容旧`hpm-bl-ota/3`（app0.bin完整槽，manifest2000/入口3000）及新`hpm-bl-ota/4`（app.bin tail，manifest物理3000/入口4000）。max_format3/4必须与文件精确匹配，格式4还核对caps bit8和明确布局，擦写前拒绝跨布局。
 - 检查ZIP唯一成员/名称/限长、meta、digest、manifest/padding、产品/硬件/ARV、P-256签名和目标公钥指纹；旧3解析及ROM检查保留。格式4的前12 KiB是制造资产，不由升级包修复。
-- 格式4加密包携带128 B opaque key_wrap.bin；GUI只核对公开结构/CRC/绑定，设备解封并核对签名覆盖的密钥材料承诺。目标须报告EXIP升级能力且编码匹配；不降级成明文。GUI不持有wrap-key或DEK/nonce，不引用旧gs_can R2在线profile；V3当前只用本地文件。10-30 Linux单板加密CAN已通过；自动制造量产配方和其他平台仍待验收。
+- 格式4加密包携带128 B opaque key_wrap.bin；GUI只核对公开结构/CRC/绑定，设备解封并核对签名覆盖的密钥材料承诺。目标须报告EXIP升级能力且编码匹配；不降级成明文。GUI不持有wrap-key或DEK/nonce，不引用旧 gs_can 或 OPEN bimu 的在线配置。加密 V3 使用本地文件。10-30 Linux单板加密CAN已通过；自动制造量产配方和其他平台仍待验收。
 
-V3 执行 `PREPARE → WRITE → COMMIT → JUMP`；擦写前校验签名和兼容范围。WRITE 命令之间可取消，COMMIT／JUMP 等待完整应答。GUI 区分 JUMP ACK 与 APP 健康确认，当前没有通用 APP 健康通道。
+V3 执行 `PREPARE → WRITE → COMMIT → JUMP`；擦写前按安全模式校验完整性、签名要求和兼容范围。WRITE 命令之间可取消，COMMIT／JUMP 等待完整应答。GUI 区分 JUMP ACK 与 APP 健康确认，当前没有通用 APP 健康通道。
 
 ## CAN 对象字典与长度
 

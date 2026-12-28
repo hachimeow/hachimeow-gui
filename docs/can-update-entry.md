@@ -7,7 +7,7 @@ CAN 页面统一处理 HPM V3、STM32 CANopen DFU 和 Motor IAP。默认只监�
 1. 选择接口，默认已验证的 Classic CAN 1 Mbit/s。
 2. 点击发现；候选来自心跳，身份读取失败、未知型号、未配置身份和保留 ID 均明确显示并禁用。
 3. 选中已知设备，由本地产品表选择对应后端。
-4. STM32 和 Motor IAP 保留各自身份绑定的在线发布和本地文件路径。HPM V3 选择设备后连接 Bootloader，再选择兼容的本地 `.hpmota`。
+4. STM32 和 Motor IAP 保留各自身份绑定的在线发布和本地文件路径。HPM V3 选择设备后连接 Bootloader。OPEN 版 bimu PCB 1.1 会自动获取最新稳定版，可重试或手选兼容的本地 `.hpmota`。其余 V3 设备手选本地固件。
 5. HPM 在新连接上复核完整 `0x1018`。只有底盘 IMU 允许同一节点、厂商、产品和序列号的应用与 Bootloader 两种 revision 互换。上位机只在用户点击「连接 IMU Bootloader」且确认应用正在运行后定向复位一次。收到新心跳并复核 Bootloader 身份后，检查 INFO 产品与 UID 派生的序列号，再发 CLAIM。详见 [HPM V3 升级](hpm-v3-update.md)。
 
 HPM 已登记 HPM5300EVK（`6865786D/45564B33`）和底盘九轴 IMU（`6865786D/62696D75`）。HPM 的 CLAIM 后 RAM 锁存、无周期保活、RELEASE 不自动启动逻辑保持。USB 入口仍支持精确 0100→gcan legacy profile 和独立 V3 signed package。

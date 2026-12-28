@@ -113,10 +113,10 @@ export function HpmDfuFlow({ onBusyChange, mode = "usb", recoveryToken, recovery
         : await hpmDfuApi.probe();
       setDevice(found);
       message.success(copy.deviceRecognized);
-      if (found.protocol_version === 2 && found.security_mode === "production_confidential") {
+      if (found.online_available) {
         await prepareLatest();
       } else if (found.protocol_version !== 3) {
-        setOnlineError(copy.developmentLocalOnly);
+        setOnlineError(found.security_mode === "development" ? copy.developmentLocalOnly : copy.noMatchingRelease);
       }
     } catch (caught) {
       setError(dfuError(caught));
@@ -252,7 +252,7 @@ export function HpmDfuFlow({ onBusyChange, mode = "usb", recoveryToken, recovery
               {device && <>
                 {device.protocol_version === 3 && <Alert type="success" showIcon message={copy.waitLatched} />}
                 <DeviceDetails device={device} copy={copy} />
-                <Button disabled={busy || probing} onClick={() => void hpmDfuApi.leave().then(() => { setDevice(null); resetArtifact(); }).catch(e => setError(dfuError(e)))}>{copy.releaseCapture}</Button>
+                <Button disabled={busy || probing || fetchingLatest || validating} onClick={() => void hpmDfuApi.leave().then(() => { setDevice(null); resetArtifact(); }).catch(e => setError(dfuError(e)))}>{copy.releaseCapture}</Button>
               </>}
             </Space>
           </Card>
@@ -270,7 +270,7 @@ export function HpmDfuFlow({ onBusyChange, mode = "usb", recoveryToken, recovery
                 <Alert
                   type="success"
                   showIcon
-                  message={copy.latestReady}
+                  message={[copy.latestReady, prepared.release_version].filter(Boolean).join(" · ")}
                   description={copy.onlineValidation}
                 />
               ) : prepared?.artifact_source === "local" ? (
@@ -280,7 +280,7 @@ export function HpmDfuFlow({ onBusyChange, mode = "usb", recoveryToken, recovery
                   message={copy.validationPassed}
                   description={copy.localStillValidated}
                 />
-              ) : device?.protocol_version === 3 ? (
+              ) : device?.protocol_version === 3 && !onlineError ? (
                 <Alert type="info" showIcon message={device.security_mode === "open_plaintext" ? copy.openLocal : copy.v3LocalOnly} />
               ) : onlineError ? (
                 <Alert
@@ -315,7 +315,7 @@ export function HpmDfuFlow({ onBusyChange, mode = "usb", recoveryToken, recovery
                 }}
               />
               <Space wrap>
-                {device?.protocol_version === 2 && device.security_mode === "production_confidential" && (
+                {device?.online_available && (
                   <Button
                     disabled={busy || probing || fetchingLatest || validating}
                     loading={fetchingLatest}
@@ -356,7 +356,7 @@ export function HpmDfuFlow({ onBusyChange, mode = "usb", recoveryToken, recovery
                 </Button>
                 <Button
                   disabled={
-                    (!busy && !probing) ||
+                    (!busy && !probing) || fetchingLatest ||
                     cancelRequested ||
                     progress?.cancellable === false
                   }
@@ -469,7 +469,11 @@ function ArtifactDetails({
         <Tag>
           {prepared.artifact_kind === "legacy_hpmota_v2"
             ? ".hpmota v2"
-            : prepared.artifact_kind === "signed_hpmota_v3" ? ".hpmota v3 · P-256" : copy.rawDevelopment}
+            : prepared.artifact_kind === "signed_hpmota_v3"
+              ? ".hpmota V3 · P-256"
+              : prepared.artifact_kind === "open_hpmota_v3"
+                ? ".hpmota V3 · OPEN"
+                : copy.rawDevelopment}
         </Tag>
       </Space>
       <Descriptions size="small" column={1} className="dfu-descriptions">
@@ -483,7 +487,9 @@ function ArtifactDetails({
             {prepared.release_version} · {copy.notAntiRollback}
           </Descriptions.Item>
         )}
-        {prepared.signature_state && <Descriptions.Item label="Authentication">{prepared.signature_state === "unsigned_open" ? "OPEN · unsigned" : prepared.signature_state === "package_signature_verified" ? "OPEN · package signature (user key allowed)" : prepared.signature_state === "product_root_verified" ? "Package signature checked · device key fingerprint matched" : "Legacy"}</Descriptions.Item>}
+        <Descriptions.Item label={copy.authentication}>
+          {copy.signatureState[prepared.signature_state]}
+        </Descriptions.Item>
         <Descriptions.Item label={copy.fileSha}>
           <Typography.Text copyable={{ text: prepared.source_sha256 }}>
             {shortHash(prepared.source_sha256)}
@@ -581,7 +587,7 @@ function textFor(lang: "en" | "zh") {
       eyebrow: "固件维护",
       title: "设备升级",
       lead:
-        "HPM 支持 USB 与 Classic CAN V3 签名升级，并保留旧 gs_can USB 流程。其他 CAN 产品继续按完整 0x1018 身份选择升级后端。",
+        "HPM 支持 USB 与 Classic CAN V3 升级，并保留旧 gs_can USB 流程。其他 CAN 产品继续按完整 0x1018 身份选择升级后端。",
       canTransportLabel: "其他 CAN",
       canInterface: "CAN 接口（1 Mbit/s）",
       lssAssign: "未配置节点：通过 LSS 分配地址",
@@ -593,10 +599,17 @@ function textFor(lang: "en" | "zh") {
       canCaptureHint: "先开始等待，再给目标上电。收到心跳后才发送 LSS／SDO；仅用 11 位 Classic CAN 帧。当前一次捕获一个目标。",
       waitLatched: "已捕获：保持等待，无需保活；断线或释放后也不会自行启动 APP。",
       releaseCapture: "释放连接",
+      authentication: "固件认证",
+      signatureState: {
+        unsigned_open: "OPEN · 无签名明文",
+        package_signature_verified: "OPEN · 包签名已验证（允许用户密钥）",
+        product_root_verified: "包签名已验证，设备公钥指纹匹配",
+        legacy: "旧版协议",
+      },
       signedPlaintext: "明文 · P-256 签名",
       enforced: "强制执行防回滚下限",
       v3ArvCorrupt: "OTP floor 异常，拒绝写入",
-      localAfterCapture: "连接 Bootloader 后，请选择本地 .hpmota 文件。",
+      localAfterCapture: "连接 Bootloader 后，符合条件的 bimu 会自动获取最新固件。也可以手选本地 .hpmota。",
       chooseOta: "选择本地 .hpmota",
       openLocal: "此 OPEN 设备支持签名或无签名的明文 .hpmota 文件。请选择与硬件版本匹配的本地固件。",
       v3LocalOnly: "请选择与设备匹配的本地签名 .hpmota 文件。",
@@ -612,11 +625,12 @@ function textFor(lang: "en" | "zh") {
       artifactStep: "2 · 获取并校验升级文件",
       latestReady: "最新 R2 固件已下载并通过前置校验",
       onlineValidation:
-        "固定 HTTPS 路径提供 release 与整包 SHA 绑定；下载内容仍执行和手选文件完全相同的设备、格式、长度与密钥指纹校验。",
-      onlineUnavailable: "在线固件暂不可用，可重试或手动选择文件",
-      scanForLatest: "识别受保护设备后会自动获取最新固件",
+        "通过固定 HTTPS 地址下载，核对发布信息、文件大小和 SHA-256，再按设备的硬件版本和安全模式校验固件。",
+      onlineUnavailable: "在线固件暂不可用，可手动选择文件",
+      scanForLatest: "识别到支持在线升级的设备后会自动获取最新固件",
       localStillValidated:
-        "手动选择只改变文件来源，不会绕过身份、格式、SHA、长度或密钥指纹检查。",
+        "本地文件同样要通过设备身份、格式和对应安全模式的校验。",
+      noMatchingRelease: "此设备没有匹配的在线固件，请选择本地文件。",
       developmentLocalOnly:
         "开发模式设备不请求在线 secure 制品，请手动选择 plaintext .bin。",
       retryLatest: "重新获取最新固件",
@@ -675,8 +689,8 @@ function textFor(lang: "en" | "zh") {
         "设备可能保留在 Bootloader。请保持供电并重新执行一次完整升级。",
       stage: {
         capturing: "等待捕获",
-        preparing: "验证签名与升级条件",
-        committing: "完整验签并提交试运行镜像",
+        preparing: "验证固件与升级条件",
+        committing: "校验并提交试运行镜像",
         connecting: "连接 Bootloader",
         revalidating: "重新核对 UID、产品 profile 和安全状态",
         erasing: "擦除 APP0",
@@ -691,7 +705,7 @@ function textFor(lang: "en" | "zh") {
     eyebrow: "Firmware maintenance",
     title: "Device Firmware Update",
     lead:
-      "HPM supports signed V3 updates over USB and Classic CAN, plus legacy gs_can USB. Other CAN devices keep their exact 0x1018-based update backend.",
+      "HPM supports V3 updates over USB and Classic CAN, plus legacy gs_can USB. Other CAN devices keep their exact 0x1018-based update backend.",
     canTransportLabel: "Other CAN",
     canInterface: "CAN interface (1 Mbit/s)",
     lssAssign: "Unconfigured node: assign an address using LSS",
@@ -703,10 +717,17 @@ function textFor(lang: "en" | "zh") {
     canCaptureHint: "Start waiting before powering on the target. Send LSS/SDO only after its heartbeat; 11-bit Classic CAN only. Captures one target at a time.",
     waitLatched: "Captured: waiting without keepalives. Disconnecting or releasing does not start the APP.",
     releaseCapture: "Release connection",
+    authentication: "Authentication",
+    signatureState: {
+      unsigned_open: "OPEN · unsigned plaintext",
+      package_signature_verified: "OPEN · package signature verified (user key allowed)",
+      product_root_verified: "Package signature verified · device key fingerprint matched",
+      legacy: "Legacy",
+    },
     signedPlaintext: "Plaintext · P-256 signed",
     enforced: "rollback floor enforced",
     v3ArvCorrupt: "Corrupt OTP floor; writing is blocked",
-    localAfterCapture: "Connect the bootloader to select a local .hpmota file.",
+    localAfterCapture: "Connect the bootloader to fetch the latest release for supported bimu devices or choose a local .hpmota file.",
     chooseOta: "Choose local .hpmota",
     openLocal: "This OPEN device accepts signed or unsigned plaintext .hpmota files. Choose local firmware for this hardware version.",
     v3LocalOnly: "Select a signed local .hpmota file for this device.",
@@ -723,13 +744,14 @@ function textFor(lang: "en" | "zh") {
     artifactStep: "2 · Fetch and validate firmware",
     latestReady: "The latest R2 firmware passed preflight validation",
     onlineValidation:
-      "The fixed HTTPS path binds the release and whole-file SHA. Downloaded bytes still pass the same device, format, length and key-fingerprint checks as a local file.",
+      "The updater checks release metadata, size and SHA-256 over fixed-origin HTTPS, then validates the package against the device hardware and security mode.",
     onlineUnavailable:
-      "Online firmware is unavailable; retry or select a local file",
+      "Online firmware unavailable. You can select a local file.",
     scanForLatest:
-      "Recognizing a protected device automatically fetches its latest firmware",
+      "The latest firmware is fetched automatically for supported devices",
     localStillValidated:
-      "Manual selection changes only the source; it never bypasses identity, format, SHA, size or key-fingerprint checks.",
+      "Local files must pass the same checks for device identity, package format and security mode.",
+    noMatchingRelease: "No online release matches this device. Select a local file.",
     developmentLocalOnly:
       "Development devices do not request an online secure artifact; select a plaintext .bin locally.",
     retryLatest: "Fetch latest again",
@@ -789,7 +811,7 @@ function textFor(lang: "en" | "zh") {
       "The device may remain in Bootloader. Keep power applied and run one complete upgrade again.",
     stage: {
       capturing: "Waiting for capture",
-      preparing: "Validate signature and update policy",
+      preparing: "Validate firmware and update policy",
       committing: "Verify image and commit trial",
       connecting: "Connect Bootloader",
       revalidating: "Revalidate UID, product profile and security state",

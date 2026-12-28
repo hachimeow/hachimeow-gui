@@ -62,6 +62,13 @@ export interface BimuState {
   age_ms: number | null;
   chip_age_ms: number | null;
   diagnostic_age_ms: number | null;
+  stream: {
+    odr_hz: number;
+    raw_period_ms: number;
+    chip_period_ms: number;
+  };
+  pdo_rate_hz: number;
+  sensor_rate_hz: number;
   rate_hz: number;
   chip_rate_hz: number;
   bias_dps: Vec3;

@@ -333,7 +333,7 @@ On launch you pick a tool (extensible for future utilities like zero-point
 setting). The choice is made *before* connecting, which lets each tool open the
 bus with the right settings:
 
-- **IMU** — independent HPM bimu workspace: dual host x-io / chip SFLP 3D poses, quaternions/Euler charts, raw nine-axis data, 64-byte diagnostic PDO3, host calibration/common zero and full-rate recent CSV. See [IMU workspace](docs/imu-workspace.md) for profiles, validity and validation limits.
+- **IMU** — independent HPM bimu workspace with automatic 120/960 Hz sensor detection, up to 500 Hz raw PDO1, dual host x-io / chip SFLP 3D poses, quaternions/Euler charts, raw nine-axis data, 64-byte diagnostic PDO3, host calibration/common zero and full-rate recent CSV. See [IMU workspace](docs/imu-workspace.md) for profiles, validity and validation limits.
 - **Motor Control** — everything above. Broadcasts our heartbeat (the motor's
   `0x1016` consumer needs it).
 - **Product Authenticity** — a public, always-visible verification and
@@ -356,8 +356,9 @@ bus with the right settings:
   checks reject Node-IDs 100/101 in control, settings assignments and upgrades.
   For bimu, **Connect IMU bootloader** verifies the selected node and restarts
   it once if the application is running. IMU data pauses until the application
-  starts again. HPM V3 uses local `.hpmota` packages for the device's layout
-  and security mode. STM32 and Motor paths retain their
+  starts again. OPEN bimu PCB 1.1 devices automatically fetch the latest stable
+  `.hpmota` after capture. Check the release version before confirming the write.
+  All HPM V3 devices can use compatible local files. STM32 and Motor paths retain their
   identity-bound online/native package policies and required calibration backups.
   USB keeps exact `0x0100 → gcan` legacy `.hpmota/2` / development `.bin`
   compatibility alongside V3. An upgrade ACK does not prove application health.

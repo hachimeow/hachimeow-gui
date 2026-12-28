@@ -153,7 +153,7 @@ function PoseCard({
         </Typography.Paragraph>
       )}
       <Typography.Text type="secondary">
-        {fmt(rate, 1)} Hz · {L("接收年龄", "RX age")} {fmt(age, 0)} ms · X/Y/Z =
+        {L("有效更新", "Fresh samples")} {fmt(rate, 1)} Hz · {L("接收年龄", "RX age")} {fmt(age, 0)} ms · X/Y/Z =
         R/G/B
       </Typography.Text>
     </Card>
@@ -178,7 +178,7 @@ export function BimuPanel({
   const [sessionId, setSessionId] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [period, setPeriod] = useState(8);
+  const [period, setPeriod] = useState(0);
   const [history, setHistory] = useState<BimuPoint[]>([]);
   const [paused, setPaused] = useState(false);
   const [seconds, setSeconds] = useState(20);
@@ -313,10 +313,15 @@ export function BimuPanel({
             value={period}
             onChange={setPeriod}
             disabled={active || busy}
-            options={[8, 10, 20].map((value) => ({
-              value,
-              label: `PDO1/2 · ${value} ms`,
-            }))}
+            style={{ width: 238 }}
+            options={[
+              { value: 0, label: L("自动 · 按传感器配置", "Auto · sensor settings") },
+              { value: 2, label: L("2 / 8 ms · 仅 960 Hz 固件", "2 / 8 ms · 960 Hz only") },
+              ...[8, 10, 20].map((value) => ({
+                value,
+                label: "PDO1/2 · " + value + " ms",
+              })),
+            ]}
           />
           {!active ? (
             <Button
@@ -370,10 +375,26 @@ export function BimuPanel({
           "PDO1 raw 9-axis / PDO2 chip SFLP / PDO3 64-byte diagnostics",
         )}
         description={L(
-          "x-io Fusion 在电脑端运行；两套姿态均为六轴相对航向，地磁只显示，不参与融合。校准和归零仅影响本次电脑会话。",
-          "x-io Fusion runs on this computer. Both poses use six-axis relative heading; the magnetometer is displayed but not fused. Calibration and zero affect this host session only.",
+          "自动模式下，960 Hz 固件以 500 Hz 发送 PDO1，120 Hz 固件沿用 8 ms 周期。两套姿态均使用六轴相对航向，地磁仅供显示。校准和归零仅影响本次电脑会话。",
+          "Auto selects 500 Hz PDO1 for 960 Hz firmware and 8 ms for 120 Hz firmware. Both poses use six-axis relative heading. Magnetometer data is for display only. Calibration and zero affect this host session only.",
         )}
       />
+      {active && s && (
+        <Space wrap size={[16, 4]}>
+          <Tag color="blue">
+            {L("六轴配置", "IMU ODR")} {s.stream.odr_hz} Hz
+          </Tag>
+          <Typography.Text>
+            PDO1 / PDO2 · {s.stream.raw_period_ms} / {s.stream.chip_period_ms} ms
+          </Typography.Text>
+          <Typography.Text>
+            {L("六轴实测（计数器）", "IMU sample counter")} {fmt(s.sensor_rate_hz, 1)} Hz
+          </Typography.Text>
+          <Typography.Text>
+            {L("PDO1 接收", "PDO1 RX")} {fmt(s.pdo_rate_hz, 1)} Hz
+          </Typography.Text>
+        </Space>
+      )}
       {error && <Alert type="error" showIcon message={error} />}
       {active &&
       ((chip?.status ?? 0) & 0xc0 ||

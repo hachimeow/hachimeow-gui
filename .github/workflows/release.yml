@@ -247,16 +247,15 @@ jobs:
           releaseName: "HachiMeow GUI v${{ needs.version.outputs.app_version }}"
           releaseDraft: true
           releaseBody: |
-            ## Chassis IMU firmware updates over CAN
+            ## Online firmware updates and 500 Hz data for the chassis IMU
 
-            In Firmware Update, discover and select the bimu node, then choose **Connect IMU bootloader**. The updater verifies the device, resets only the selected IMU if its application is running, and connects to the V3 bootloader. Keep power connected. IMU data pauses during this operation.
+            In **Firmware Update**, discover and select the bimu node, then choose **Connect IMU bootloader**. Connecting interrupts IMU data. Keep power connected.
 
-            - Fixed the `0x06020000 (ObjectDoesNotExist)` error when connecting from the running IMU application.
-            - Fixed rejection of the same IMU when its revision changes on entering the bootloader. The updater still checks the model, serial and bootloader UID.
-            - Fixed model validation in HPM recovery for nodes that already have a CANopen address.
-            - Clarified when hardware information becomes available and which local `.hpmota` files an OPEN device accepts.
+            - OPEN bimu PCB 1.1 devices now fetch the latest stable firmware automatically. The updater checks the package and rechecks the connected device. Review the version and confirm before writing. You can retry a failed download or select a compatible local `.hpmota` file.
+            - In **IMU**, the new **Auto** setting detects the sensor configuration. Firmware 0.3.0 samples at 960 Hz and sends raw PDO1 data at up to 500 Hz. Earlier 120 Hz firmware keeps its 8 ms period. Chip SFLP still updates at about 120 Hz.
+            - The panel shows the sensor sample rate and PDO1 receive rate separately. CSV export retains the latest 60 seconds at 500 Hz.
 
-            Connecting does not write firmware. Select a compatible local package and confirm the upgrade separately.
+            Use Classic CAN at 1 Mbit/s for firmware updates and CAN FD at 1 Mbit/s nominal, 4 Mbit/s data for measurements.
 
             ## Downloads
 

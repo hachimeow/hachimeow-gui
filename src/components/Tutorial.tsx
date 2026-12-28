@@ -241,8 +241,8 @@ const DFU_SLIDES: Slide[] = [
   {
     title: { en: "2 · Validate firmware", zh: "2 · 校验固件" },
     body: {
-      en: "For HPM V3, choose a local .hpmota file matching the product, hardware version and security mode. Protected legacy gs_can USB devices fetch their release automatically.",
-      zh: "HPM V3 请选择匹配产品、硬件版本和安全模式的本地 .hpmota 文件。受保护的旧版 gs_can USB 设备会自动获取固件。",
+      en: "OPEN bimu PCB 1.1 and supported protected gs_can USB devices fetch the latest release after capture. Check the version before confirming. HPM V3 also accepts compatible local .hpmota files.",
+      zh: "连接后，OPEN 版 bimu PCB 1.1 和受支持的旧版加密 gs_can USB 设备会自动获取最新固件。请核对版本后再确认。HPM V3 也可手选兼容的本地 .hpmota 文件。",
     },
   },
   {
@@ -371,7 +371,7 @@ export const TUTORIALS: Record<string, Slide[]> = {
   control: CONTROL_SLIDES,
   imu: [
     { title: { en: "1 · Connect and select", zh: "1 · 连接并选择" }, body: { en: "Use CAN-FD at 1M / 4M for HPM bimu. Only known IMUs appear; identity and hardware are checked again before any setup writes.", zh: "HPM bimu 使用 CAN-FD 1M / 4M。列表只显示已知 IMU，配置写入前再次核对身份和硬件版本。" } },
-    { title: { en: "2 · Configure and compare", zh: "2 · 配置与对比" }, body: { en: "Configure & acquire maps raw PDO1, SFLP PDO2 and 64-byte diagnostic PDO3 in RAM. Hold still for host bias calibration, then zero both poses. Both algorithms have relative yaw; neither fuses the magnetometer.", zh: "「配置并开始采集」在 RAM 中设置原始 PDO1、SFLP PDO2 和 64 字节诊断 PDO3。静止校准电脑端零偏，再同时归零。两套算法均为相对航向，不融合地磁。" } },
+    { title: { en: "2 · Configure and compare", zh: "2 · 配置与对比" }, body: { en: "Auto sets PDO1/PDO2 to 2/8 ms for 960 Hz firmware or 8/8 ms for 120 Hz. Compare the IMU sample rate and PDO1 RX rate. Hold still for host bias calibration, then zero both poses. Both algorithms have relative yaw; neither fuses the magnetometer.", zh: "自动模式按六轴采样率设置 PDO1/PDO2。960 Hz 用 2/8 ms，120 Hz 用 8/8 ms。开始采集后可分别查看六轴实测频率和 PDO1 接收频率。静止校准电脑端零偏，再同时归零。两套算法均为相对航向，不融合地磁。" } },
     { title: { en: "3 · Inspect and export", zh: "3 · 检查和导出" }, body: { en: "Inspect quaternions, Euler angles, nine-axis charts, gravity, bias and diagnostics. Export saves the latest 60 seconds at full RX rate to a local CSV. Stopping only ends host capture; RAM mappings remain until the device resets.", zh: "查看四元数、欧拉角、九轴曲线、重力、零偏和诊断；CSV 保存最近 60 秒的完整接收采样。停止只结束电脑采集，RAM 映射保留到设备复位。" } },
   ],
   settings: SETTINGS_SLIDES,

@@ -5,7 +5,7 @@ Open **IMU** from Device Applications, alongside Motor Control. HPM bimu uses a 
 ## Connect and acquire
 
 1. Connect CAN-FD at nominal 1 Mbit/s and data 4 Mbit/s. Linux uses SocketCAN; macOS/Windows use the existing gs_usb backend. SocketCAN timing is configured outside the GUI.
-2. Select the discovered IMU. HPM bimu must match `1018:01=6865786D`, `1018:02=62696D75`. Hardware `2102:00=00010000/00010001` and sensor configuration `3100:01..04=2,6,2,6` are checked again before setup. Reserved Node-IDs 100/101 cannot be selected.
+2. Select the discovered IMU. HPM bimu must match `1018:01=6865786D`, `1018:02=62696D75`. Hardware `2102:00=00010000/00010001` and sensor configuration `3100:01..04` are checked again before setup. Reserved Node-IDs 100/101 cannot be selected.
 3. **Configure & acquire** saves the three previous PDO profiles, directs only this node to PRE-OPERATIONAL, maps/readbacks PDO1–3, then starts it. The selected serial must match a fresh identity. Unknown products receive no configuration writes. Setup failure attempts full RAM-profile rollback only if identity still matches; the target stays PRE-OPERATIONAL.
 4. Keep the PCB still for **Still calibration · 2 s**, then **Zero both poses**. Motion or too few fresh samples rejects calibration. This changes host bias and references only, without persisting settings to the device.
 5. Inspect charts and diagnostic fields. **Export last 60 s · CSV** writes full RX-rate data to the platform app-data directory's `captures/` folder and shows the path. Export remains available after Stop until a new acquisition replaces the on-screen capture. This is a bounded recent-history recorder, not continuous disk logging.
@@ -14,7 +14,16 @@ Stop ends host reception only. RAM mappings remain until the device resets; no N
 
 ## PDO profiles
 
-All payload fields are little endian, standard 11-bit identifiers, CAN-FD. BRS follows the device's existing communication configuration. PDO1/2 period is selectable as 8, 10 or 20 ms. PDO3 is 100 ms. There are at most 24 objects and 64 payload bytes per PDO in this firmware; this viewer uses 13/13/16 objects respectively.
+All payload fields are little endian, standard 11-bit identifiers, CAN-FD. BRS follows the device's existing communication configuration. PDO3 is 100 ms. There are at most 24 objects and 64 payload bytes per PDO in this firmware; this viewer uses 13/13/16 objects respectively.
+
+**Auto** reads all four sensor settings before any NMT or configuration write. The GUI leaves these settings unchanged. Unknown ranges and mismatched accelerometer/gyro rates stop setup.
+
+| `3100:01..04` | IMU output data rate | Auto PDO1 | Auto PDO2 |
+| --- | --- | --- | --- |
+| `2,6,2,6` | 120 Hz | 8 ms | 8 ms |
+| `2,9,2,9` | 960 Hz | 2 ms (500 Hz) | 8 ms |
+
+Manual 2/8 ms requires 960 Hz firmware. Selecting 8, 10 or 20 ms sets both periods to that value. The IMU sample rate uses the change in the 32-bit sample counter over time. PDO1 RX counts valid frames, including repeated samples. Each pose card shows the rate of distinct samples. At 960 Hz the counter typically advances by one or two per 500 Hz PDO1 frame. Chip SFLP still updates at about 120 Hz.
 
 | PDO | COB-ID | Objects, in wire order | Logical / wire bytes |
 | --- | --- | --- | --- |
@@ -34,9 +43,11 @@ Common zero stores each estimator's current quaternion reference. Displayed quat
 
 Raw/SFLP data expire after 250 ms (chip age includes both the firmware-reported age and host reception age). Diagnostics expire after 500 ms. Stale views are marked and dimmed; comparison and calibration/zero are disabled. Invalid chip data retains the last visual pose. Duplicate counters do not refresh freshness; a backwards/discontinuous raw counter requires explicit reconfiguration, while normal u32 rollover is accepted.
 
-The UI polls sequentially at approximately 25 Hz and downsamples chart history. CSV is captured in Rust for every accepted raw sample, up to 60 seconds / 10,000 samples, and contains validity, raw data, both poses, chip raw quaternion, calibration bias, receive ages, diagnostic fields and node/serial/hardware/firmware identity. Chip/diagnostic values are the latest received values held at each raw sample; they are not interpolated or falsely synchronized. Offline or invalid values have explicit validity columns.
+The UI polls sequentially at approximately 25 Hz and downsamples chart history. CSV is captured in Rust for every accepted raw sample, up to 60 seconds with a 32,000-row safety limit, and contains validity, raw data, both poses, chip raw quaternion, calibration bias, receive ages, diagnostic fields and node/serial/hardware/firmware identity. Chip/diagnostic values are the latest received values held at each raw sample; they are not interpolated or falsely synchronized. Offline or invalid values have explicit validity columns.
 
-## Validation, 2026-11-05
+## Validation
+
+- A synthetic 62-second stream checks 960 Hz counter progression through rollover, 500 Hz PDO1 reception, 120 Hz chip updates and the 60-second CSV window. The SDO fixture checks both automatic profiles and manual overrides, including rejection before writes. These checks leave real device timing and flash acceptance for the hardware test.
 
 - Native Rust tests replay 120 recorded PCB1.1 raw/SFLP frames through the real decoders and host Fusion. Codec/units, freshness, duplicate/restart/rollover behavior, calibration rejection, quaternion comparison, CSV column consistency and buffer bounds pass.
 - A CANopen device fixture exercises real expedited SDO packets of 1/2/4 bytes, all 24 old map slots, 64-byte diagnostic mapping/readback, identity rejection and failed-setup rollback. Stop transmits no frames.

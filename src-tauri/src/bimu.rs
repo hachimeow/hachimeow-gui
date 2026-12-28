@@ -32,7 +32,7 @@ fn diag_map() -> Vec<u32> {
         .collect()
 }
 extern "C" {
-    fn bimu_fusion_new() -> *mut c_void;
+    fn bimu_fusion_new(sample_rate_hz: f32) -> *mut c_void;
     fn bimu_fusion_free(p: *mut c_void);
     fn bimu_fusion_reset(p: *mut c_void, q: *const f32);
     fn bimu_fusion_update(p: *mut c_void, g: *const f32, a: *const f32, dt: f32, q: *mut f32);
@@ -41,9 +41,10 @@ struct Fusion(NonNull<c_void>);
 // A context is owned by one Data, whose access is serialized by Mutex.
 unsafe impl Send for Fusion {}
 impl Fusion {
-    fn new() -> Result<Self> {
+    fn new(sample_rate_hz: f32) -> Result<Self> {
         Ok(Self(
-            NonNull::new(unsafe { bimu_fusion_new() }).context("Fusion allocation failed")?,
+            NonNull::new(unsafe { bimu_fusion_new(sample_rate_hz) })
+                .context("Fusion allocation failed")?,
         ))
     }
     fn reset(&mut self, q: [f32; 4]) {
@@ -143,6 +144,39 @@ impl Identity {
             self.hardware
         );
         Ok(())
+    }
+}
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+pub struct StreamSettings {
+    odr_hz: u32,
+    raw_period_ms: u32,
+    chip_period_ms: u32,
+}
+impl StreamSettings {
+    // The sensor ranges determine the payload units. Accept only known pairs.
+    fn resolve(config: [u32; 4], requested_ms: u32) -> Result<Self> {
+        let odr_hz = match config {
+            [2, 6, 2, 6] => 120,
+            [2, 9, 2, 9] => 960,
+            _ => bail!("Unsupported bimu sensor configuration 0x3100: {config:?}"),
+        };
+        let raw_period_ms = match requested_ms {
+            0 if odr_hz == 120 => 8,
+            0 | 2 if odr_hz == 960 => 2,
+            2 => bail!("2 ms PDO1 requires 960 Hz firmware. Select Auto, 8, 10 or 20 ms."),
+            8 | 10 | 20 => requested_ms,
+            _ => bail!("PDO period must be Auto, 2, 8, 10 or 20 ms"),
+        };
+        Ok(Self {
+            odr_hz,
+            raw_period_ms,
+            chip_period_ms: raw_period_ms.max(8),
+        })
+    }
+
+    fn fusion_hz(self) -> f32 {
+        // Repeated samples are not integrated, even at 125 PDOs/s on the 120 Hz firmware.
+        (1000. / self.raw_period_ms as f32).min(self.odr_hz as f32)
     }
 }
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -281,6 +315,9 @@ pub struct View {
     pub age_ms: Option<f64>,
     pub chip_age_ms: Option<f64>,
     pub diagnostic_age_ms: Option<f64>,
+    pub stream: StreamSettings,
+    pub pdo_rate_hz: f64,
+    pub sensor_rate_hz: f64,
     pub rate_hz: f64,
     pub chip_rate_hz: f64,
     pub bias_dps: [f32; 3],
@@ -322,6 +359,7 @@ struct Data {
     node: u8,
     identity: Identity,
     started: Instant,
+    stream: StreamSettings,
     fusion: Fusion,
     raw: Option<Raw>,
     chip: Option<Chip>,
@@ -340,8 +378,9 @@ struct Data {
     reconnect: bool,
     message: String,
     calibration: Option<Calibration>,
-    raw_times: VecDeque<Instant>,
-    chip_times: VecDeque<Instant>,
+    raw_times: RateWindow,
+    chip_times: RateWindow,
+    pdo_times: RateWindow,
     rows: VecDeque<Row>,
 }
 fn age(at: Option<Instant>, now: Instant) -> Option<f64> {
@@ -350,39 +389,56 @@ fn age(at: Option<Instant>, now: Instant) -> Option<f64> {
 fn recent(at: Option<Instant>, now: Instant, limit: Duration) -> bool {
     at.is_some_and(|t| now.saturating_duration_since(t) < limit)
 }
-fn rate(times: &VecDeque<Instant>, now: Instant) -> f64 {
-    let values: Vec<_> = times
-        .iter()
-        .filter(|t| now.saturating_duration_since(**t) < Duration::from_secs(2))
-        .collect();
-    if values.len() < 2 {
-        return 0.;
+// Two seconds at 500 Hz, with room for jitter. No per-frame vector allocation.
+#[derive(Default)]
+struct RateWindow(VecDeque<(Instant, u32)>);
+impl RateWindow {
+    fn record(&mut self, now: Instant, counter: u32) {
+        // Do not include a stale interval in the rate after data resumes.
+        if self
+            .0
+            .back()
+            .is_some_and(|(t, _)| now.saturating_duration_since(*t) >= FRESH)
+        {
+            self.0.clear();
+        }
+        if self.0.len() == 1024 {
+            self.0.pop_front();
+        }
+        self.0.push_back((now, counter));
     }
-    let dt = values
-        .last()
-        .unwrap()
-        .duration_since(**values.first().unwrap())
-        .as_secs_f64();
-    if dt > 0. {
-        (values.len() - 1) as f64 / dt
-    } else {
-        0.
-    }
-}
-fn remember(times: &mut VecDeque<Instant>, now: Instant) {
-    times.push_back(now);
-    while times.len() > 256 {
-        times.pop_front();
+
+    // Receive frequency and the device's independent sample counter frequency.
+    fn rates(&self, now: Instant) -> (f64, f64) {
+        let Some(&(last, counter)) = self.0.back() else {
+            return (0., 0.);
+        };
+        if now.saturating_duration_since(last) >= FRESH {
+            return (0., 0.);
+        }
+        let first = self
+            .0
+            .partition_point(|(t, _)| now.saturating_duration_since(*t) > Duration::from_secs(2));
+        let (start, initial) = self.0[first];
+        let dt = last.duration_since(start).as_secs_f64();
+        if dt == 0. {
+            return (0., 0.);
+        }
+        (
+            (self.0.len() - first - 1) as f64 / dt,
+            counter.wrapping_sub(initial) as f64 / dt,
+        )
     }
 }
 impl Data {
-    fn new(session_id: u64, node: u8, identity: Identity) -> Result<Self> {
+    fn new(session_id: u64, node: u8, identity: Identity, stream: StreamSettings) -> Result<Self> {
         Ok(Self {
             session_id,
             node,
             identity,
             started: Instant::now(),
-            fusion: Fusion::new()?,
+            stream,
+            fusion: Fusion::new(stream.fusion_hz())?,
             raw: None,
             chip: None,
             chip_q: None,
@@ -400,8 +456,9 @@ impl Data {
             reconnect: false,
             message: "Waiting for PDO1 / PDO2 / PDO3".into(),
             calibration: None,
-            raw_times: VecDeque::new(),
-            chip_times: VecDeque::new(),
+            raw_times: RateWindow::default(),
+            chip_times: RateWindow::default(),
+            pdo_times: RateWindow::default(),
             rows: VecDeque::new(),
         })
     }
@@ -419,6 +476,7 @@ impl Data {
             });
         let h = relative(self.reference, self.q);
         let c = self.chip_q.map(|q| relative(self.chip_reference, q));
+        let (rate_hz, sensor_rate_hz) = self.raw_times.rates(now);
         View {
             session_id: self.session_id,
             node_id: self.node,
@@ -435,8 +493,11 @@ impl Data {
             age_ms: age(self.raw_at, now),
             chip_age_ms: age(self.chip_at, now),
             diagnostic_age_ms: age(self.diag_at, now),
-            rate_hz: rate(&self.raw_times, now),
-            chip_rate_hz: rate(&self.chip_times, now),
+            stream: self.stream,
+            pdo_rate_hz: self.pdo_times.rates(now).0,
+            sensor_rate_hz,
+            rate_hz,
+            chip_rate_hz: self.chip_times.rates(now).0,
             bias_dps: self.bias,
             aligned: self.aligned,
             difference_deg: if self.aligned && host_valid && chip_valid {
@@ -490,6 +551,8 @@ impl Data {
                             "Invalid acceleration"
                         );
                     }
+                    // Count valid frames even if the device repeats a sensor sample.
+                    self.pdo_times.record(now, r.counter);
                     if let Some(old) = self.raw {
                         let delta = r.counter.wrapping_sub(old.counter);
                         if delta == 0 {
@@ -515,12 +578,13 @@ impl Data {
                         self.message="Host fusion initialized; still calibration and common zero are local only".into();
                     }
                     let dt = gap
+                        .filter(|d| *d <= FRESH)
                         .map(|d| d.as_secs_f32())
-                        .unwrap_or(1. / 120.)
+                        .unwrap_or_else(|| self.stream.fusion_hz().recip())
                         .clamp(0.0001, 0.1);
                     self.raw = Some(r);
                     self.raw_at = Some(now);
-                    remember(&mut self.raw_times, now);
+                    self.raw_times.record(now, r.counter);
                     if r.fault & 1 == 0 {
                         let gyro = std::array::from_fn(|i| r.gyro_dps[i] - self.bias[i]);
                         self.q = self.fusion.update(gyro, r.accel_g, dt);
@@ -569,7 +633,8 @@ impl Data {
                         diag_rx_age: v.diagnostic_age_ms,
                         aligned: v.aligned,
                     });
-                    while self.rows.len() > 10_000
+                    // 60 s at 500 Hz plus scheduling margin.
+                    while self.rows.len() > 32_000
                         || self.rows.front().is_some_and(|r| {
                             now.duration_since(self.started).as_secs_f64() * 1000. - r.elapsed_ms
                                 > 60_000.
@@ -589,7 +654,7 @@ impl Data {
                     }
                     self.chip = Some(c);
                     self.chip_at = Some(now);
-                    remember(&mut self.chip_times, now);
+                    self.chip_times.record(now, c.counter);
                 }
                 0x380 => {
                     self.diag = Some(diagnostics(f.data())?);
@@ -626,6 +691,21 @@ impl Data {
         self.message = "Both poses zeroed; yaw remains relative".into();
         Ok(())
     }
+    fn snapshot(&self) -> CsvSnapshot {
+        CsvSnapshot {
+            node: self.node,
+            identity: self.identity.clone(),
+            rows: self.rows.clone(),
+        }
+    }
+}
+
+struct CsvSnapshot {
+    node: u8,
+    identity: Identity,
+    rows: VecDeque<Row>,
+}
+impl CsvSnapshot {
     fn csv(&self) -> Result<String> {
         ensure!(!self.rows.is_empty(), "No samples to export");
         let mut out=String::from("unix_ms,elapsed_ms,counter,ax_g,ay_g,az_g,gx_dps,gy_dps,gz_dps,mx_uT,my_uT,mz_uT,temp_C,status,fault,host_qw,host_qx,host_qy,host_qz,host_roll,host_pitch,host_yaw,host_bias_x,host_bias_y,host_bias_z,chip_counter,chip_age_ms,chip_status,chip_qw,chip_qx,chip_qy,chip_qz,chip_roll,chip_pitch,chip_yaw,gravity_x_mg,gravity_y_mg,gravity_z_mg,chip_bias_x,chip_bias_y,chip_bias_z,difference_deg,imu_count,mag_count,imu_age_ms,mag_age_ms,imu_errors,mag_errors,mag_overflows,uptime_ms,spi_error,i2c_error,uart_dropped,sensor_status,sflp_count,sflp_age_ms,sflp_errors,fifo_overflows,host_valid,chip_valid,diagnostic_valid,chip_rx_age_ms,diagnostic_rx_age_ms,aligned,chip_raw_qw,chip_raw_qx,chip_raw_qy,chip_raw_qz,node_id,serial,hardware,firmware_revision\n");
@@ -856,10 +936,6 @@ impl Session {
             "Node-ID 100/101 or out of range"
         );
         ensure!(
-            matches!(period, 8 | 10 | 20),
-            "PDO period must be 8, 10 or 20 ms"
-        );
-        ensure!(
             bus.capabilities().fd && bus.capabilities().max_dlen >= 64,
             "A CAN-FD adapter supporting 64-byte frames is required"
         );
@@ -868,12 +944,11 @@ impl Session {
             expected.serial == serial,
             "Live identity changed; select the device again"
         );
-        for (s, v) in [2, 6, 2, 6].iter().enumerate() {
-            ensure!(
-                read(&*bus, node, 0x3100, s as u8 + 1).await? == *v,
-                "Unsupported sensor configuration"
-            )
+        let mut config = [0; 4];
+        for (i, value) in config.iter_mut().enumerate() {
+            *value = read(&*bus, node, 0x3100, i as u8 + 1).await?;
         }
+        let stream = StreamSettings::resolve(config, period)?;
         read(&*bus, node, 0x3008, 5).await?;
         let mut configs = Vec::new();
         for p in 0..3 {
@@ -884,14 +959,14 @@ impl Session {
             "Identity changed before configuration"
         );
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let data = Arc::new(Mutex::new(Data::new(id, node, expected.clone())?));
+        let data = Arc::new(Mutex::new(Data::new(id, node, expected.clone(), stream)?));
         let mut rx = bus
             .subscribe(CanFilter::standard(node as u16, 0x7f))
             .await?;
         nmt(&*bus, node, 0x80).await?;
         let result: Result<()> = async {
-            configure(&*bus, node, 0, &RAW_MAP, period).await?;
-            configure(&*bus, node, 1, &CHIP_MAP, period).await?;
+            configure(&*bus, node, 0, &RAW_MAP, stream.raw_period_ms).await?;
+            configure(&*bus, node, 1, &CHIP_MAP, stream.chip_period_ms).await?;
             configure(&*bus, node, 2, &diag_map(), 100).await?;
             ensure!(
                 identity(&*bus, node).await? == expected,
@@ -944,7 +1019,8 @@ impl Session {
         self.data.lock().unwrap().zero()
     }
     pub fn csv(&self) -> Result<String> {
-        self.data.lock().unwrap().csv()
+        let snapshot = self.data.lock().unwrap().snapshot();
+        snapshot.csv()
     }
     pub async fn stop(self) {
         let _ = self.stop.send(());
@@ -963,6 +1039,15 @@ mod tests {
             serial: 0x13a9cdfe,
             hardware: 0x10001,
         }
+    }
+    fn test_data(config: [u32; 4]) -> Data {
+        Data::new(
+            1,
+            31,
+            test_identity(),
+            StreamSettings::resolve(config, 0).unwrap(),
+        )
+        .unwrap()
     }
     fn payload(hex: &str) -> Vec<u8> {
         (0..hex.len())
@@ -1020,7 +1105,7 @@ mod tests {
     fn replay_real_pcb11_frames_into_both_fusions() {
         let frames: serde_json::Value =
             serde_json::from_str(include_str!("../test-data/bimu-pcb11-frames.json")).unwrap();
-        let mut data = Data::new(1, 31, test_identity()).unwrap();
+        let mut data = test_data([2, 6, 2, 6]);
         let start = data.started;
         let mut snapshots = Vec::new();
         for f in frames.as_array().unwrap() {
@@ -1049,7 +1134,7 @@ mod tests {
     }
     #[test]
     fn duplicates_do_not_keep_fresh_and_restart_requires_reconnect() {
-        let mut d = Data::new(1, 31, test_identity()).unwrap();
+        let mut d = test_data([2, 6, 2, 6]);
         let t = d.started;
         d.receive(raw_frame(123), t);
         d.receive(chip_frame(123), t);
@@ -1064,7 +1149,7 @@ mod tests {
     }
     #[test]
     fn wrapping_counter_is_not_a_restart_and_invalid_accel_does_not_refresh() {
-        let mut d = Data::new(1, 31, test_identity()).unwrap();
+        let mut d = test_data([2, 6, 2, 6]);
         let t = d.started;
         d.receive(raw_frame(u32::MAX), t);
         d.receive(raw_frame(0), t + Duration::from_millis(8));
@@ -1081,7 +1166,7 @@ mod tests {
     }
     #[test]
     fn stale_chip_never_produces_a_comparison_and_zero_needs_both() {
-        let mut d = Data::new(1, 31, test_identity()).unwrap();
+        let mut d = test_data([2, 6, 2, 6]);
         let t = d.started;
         d.receive(raw_frame(1), t);
         assert!(d.zero().is_err());
@@ -1117,13 +1202,13 @@ mod tests {
             .map(|i| [if i % 2 == 0 { 1. } else { -1. }, 0., 0.])
             .collect();
         assert!(calibration_bias(&moving, &vec![1.; 100]).is_none());
-        let mut d = Data::new(1, 31, test_identity()).unwrap();
+        let mut d = test_data([2, 6, 2, 6]);
         let t = d.started;
         d.receive(raw_frame(1), t);
         d.receive(chip_frame(1), t);
         d.receive(CanFrame::new_fd(0x39fu16, &[0; 64], true).unwrap(), t);
         d.receive(raw_frame(2), t + Duration::from_millis(8));
-        let csv = d.csv().unwrap();
+        let csv = d.snapshot().csv().unwrap();
         let rows: Vec<_> = csv.lines().collect();
         assert_eq!(rows.len(), 3);
         let width = rows[0].split(',').count();
@@ -1133,7 +1218,7 @@ mod tests {
     }
     #[test]
     fn full_rate_buffer_is_bounded_to_60_seconds() {
-        let mut d = Data::new(1, 31, test_identity()).unwrap();
+        let mut d = test_data([2, 6, 2, 6]);
         let t = d.started;
         for i in 0..8000 {
             d.receive(raw_frame(i), t + Duration::from_millis(i as u64 * 8));
@@ -1141,6 +1226,65 @@ mod tests {
         assert!(d.rows.len() <= 7501);
         assert_eq!(d.rows.back().unwrap().raw.counter, 7999);
     }
+    #[test]
+    fn high_rate_stream_separates_sensor_pdo_and_sflp_and_exports_a_minute() {
+        let mut data = test_data([2, 9, 2, 9]);
+        let t = data.started;
+        for i in 0..=31_000u32 {
+            let now = t + Duration::from_millis(i as u64 * 2);
+            if i % 4 == 0 {
+                data.receive(chip_frame(i * 120 / 500), now);
+            }
+            if i % 50 == 0 {
+                data.receive(CanFrame::new_fd(0x39fu16, &[0; 64], true).unwrap(), now);
+            }
+            // 960 Hz sensor sampled asynchronously at 500 Hz, including u32 rollover.
+            let counter = (u32::MAX - 59_000).wrapping_add(i * 960 / 500);
+            data.receive(raw_frame(counter), now);
+        }
+        let v = data.view(t + Duration::from_secs(62));
+        assert!(v.host_valid && v.chip_valid && v.diagnostic_valid);
+        assert!(!v.reconnect_required);
+        assert_eq!(v.invalid_frames, 0);
+        assert_eq!(v.sensor_rate_hz, 960.);
+        assert_eq!(v.pdo_rate_hz, 500.);
+        assert_eq!(v.rate_hz, 500.);
+        assert!((v.chip_rate_hz - 120.).abs() < 1.);
+        assert!((norm(v.host_pose.quaternion) - 1.).abs() < 1e-5);
+        assert_eq!(v.buffered_samples, 30_001);
+        assert_eq!(data.rows.front().unwrap().elapsed_ms, 2000.);
+        let csv = data.snapshot().csv().unwrap();
+        assert_eq!(csv.lines().count(), 30_002);
+        let stale = data.view(t + Duration::from_secs(63));
+        assert_eq!(
+            (stale.sensor_rate_hz, stale.pdo_rate_hz, stale.rate_hz),
+            (0., 0., 0.)
+        );
+    }
+
+    #[test]
+    fn repeated_raw_samples_count_toward_bus_rate_only() {
+        let mut data = test_data([2, 6, 2, 6]);
+        let t = data.started;
+        for i in 0..=250u32 {
+            data.receive(
+                raw_frame(i * 120 / 125),
+                t + Duration::from_millis(i as u64 * 8),
+            );
+        }
+        let v = data.view(t + Duration::from_secs(2));
+        assert_eq!(v.pdo_rate_hz, 125.);
+        assert_eq!(v.sensor_rate_hz, 120.);
+        assert_eq!(v.rate_hz, 120.);
+        assert_eq!(v.duplicate_frames, 10);
+        assert_eq!(v.buffered_samples, 241);
+        data.receive(raw_frame(360), t + Duration::from_secs(3));
+        data.receive(raw_frame(361), t + Duration::from_millis(3008));
+        let resumed = data.view(t + Duration::from_millis(3008));
+        assert_eq!(resumed.pdo_rate_hz, 125.);
+        assert_eq!(resumed.rate_hz, 125.);
+    }
+
     // An expedited-SDO device fixture exercises actual canopen-sdo requests,
     // numeric widths, all 24 mapping slots and PRE-OP rollback, without a bus.
     use async_trait::async_trait;
@@ -1254,6 +1398,76 @@ mod tests {
             Ok(())
         }
     }
+    #[tokio::test]
+    async fn auto_and_manual_periods_configure_raw_and_chip_independently() {
+        for (odr, requested, raw, chip, fusion) in [
+            (6, 0, 8, 8, 120.),
+            (9, 0, 2, 8, 500.),
+            (9, 2, 2, 8, 500.),
+            (9, 8, 8, 8, 125.),
+            (6, 10, 10, 10, 100.),
+            (9, 20, 20, 20, 50.),
+        ] {
+            let bus = Arc::new(Bus::new());
+            for sub in [2, 4] {
+                bus.0
+                    .lock()
+                    .unwrap()
+                    .objects
+                    .insert((0x3100, sub), vec![odr]);
+            }
+            let session = Session::start(bus.clone(), 31, test_identity().serial, requested)
+                .await
+                .unwrap();
+            let stream = session.view().stream;
+            assert_eq!(stream.odr_hz, if odr == 6 { 120 } else { 960 });
+            assert_eq!(stream.fusion_hz(), fusion);
+            assert_eq!((stream.raw_period_ms, stream.chip_period_ms), (raw, chip));
+            {
+                let s = bus.0.lock().unwrap();
+                for (p, period) in [raw, chip, 100].into_iter().enumerate() {
+                    assert_eq!(
+                        s.objects[&(0x1800 + p as u16, 5)],
+                        (period as u16).to_le_bytes()
+                    );
+                }
+            }
+            session.stop().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn unsupported_profile_or_period_stops_before_nmt_or_writes() {
+        for (config, requested) in [
+            ([2, 6, 2, 6], 2),
+            ([2, 6, 2, 9], 0),
+            ([2, 9, 2, 6], 8),
+            ([1, 9, 2, 9], 0),
+            ([2, 9, 2, 9], 1),
+        ] {
+            let bus = Arc::new(Bus::new());
+            for (i, val) in config.into_iter().enumerate() {
+                bus.0
+                    .lock()
+                    .unwrap()
+                    .objects
+                    .insert((0x3100, i as u8 + 1), vec![val]);
+            }
+            assert!(
+                Session::start(bus.clone(), 31, test_identity().serial, requested)
+                    .await
+                    .is_err()
+            );
+            assert!(bus
+                .0
+                .lock()
+                .unwrap()
+                .sent
+                .iter()
+                .all(|f| f.id().raw() == 0x61f && f.data()[0] == 0x40));
+        }
+    }
+
     #[tokio::test]
     async fn runtime_setup_reads_u8_u16_u32_and_stop_sends_nothing() {
         let bus = Arc::new(Bus::new());

@@ -1,12 +1,12 @@
 /* Opaque x-io Fusion bridge. No duplicated AHRS implementation. */
 #include "FusionAhrs.h"
 #include <stdlib.h>
-void *bimu_fusion_new(void) {
+void *bimu_fusion_new(float sample_rate_hz) {
     FusionAhrs *f = malloc(sizeof(*f));
     if (!f) return NULL;
     FusionAhrsInitialise(f);
     FusionAhrsSettings s = fusionAhrsDefaultSettings;
-    s.sampleRate=120; s.convention=FusionConventionNwu; s.gain=0.5f;
+    s.sampleRate=sample_rate_hz; s.convention=FusionConventionNwu; s.gain=0.5f;
     s.gyroscopeRange=500; s.accelerationRejection=10; s.rejectionTimeout=5;
     FusionAhrsSetSettings(f,&s);
     return f;

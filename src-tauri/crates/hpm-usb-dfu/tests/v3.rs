@@ -231,6 +231,26 @@ fn claim_requires_matching_identity_nonce_owner_and_nonexpiring_wait() {
     }
 }
 #[test]
+fn download_revalidation_only_reads_info_on_the_original_session() {
+    let (_, info, _, _) = fixture();
+    let trace = Arc::new(Mutex::new(Trace::default()));
+    let mut session = claimed(trace.clone(), info.clone(), [0; 20]).unwrap();
+    session.revalidate(&info).unwrap();
+    let mut other = info.clone();
+    other.floor += 1;
+    assert!(session.revalidate(&other).is_err());
+    trace.lock().unwrap().changed = true;
+    assert!(session.revalidate(&info).is_err());
+    session.close();
+    assert!(session.revalidate(&info).is_err());
+    let requests = &trace.lock().unwrap().requests;
+    assert_eq!(
+        requests.iter().map(|p| p[0]).collect::<Vec<_>>(),
+        [CLAIM, 1, 1, 1, RELEASE]
+    );
+}
+
+#[test]
 fn flash_revalidates_and_uses_prepare_write_commit_jump_without_legacy_kn() {
     let (bytes, info, image, _) = fixture();
     let a = Artifact::parse(bytes, info.clone()).unwrap();

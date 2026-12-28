@@ -481,6 +481,26 @@ impl Session {
             self.closed = true;
         }
     }
+    /// Read GET_INFO again on the claimed transport, without preparing a write.
+    pub fn revalidate(&mut self, expected: &DeviceInfo) -> Result<()> {
+        if self.closed {
+            return Err(protocol(
+                "capture session is closed; wait for the device again",
+            ));
+        }
+        self.seq = self.seq.wrapping_add(1);
+        let current = parse_info(&query(
+            self.transport.as_mut(),
+            1,
+            self.seq,
+            &[],
+            Instant::now() + Duration::from_secs(3),
+        )?)?;
+        if current != self.info || &current != expected {
+            return Err(DfuError::DeviceChanged);
+        }
+        Ok(())
+    }
     pub fn flash(
         &mut self,
         artifact: &Artifact,
@@ -493,17 +513,7 @@ impl Session {
             total: 1,
             cancellable: true,
         });
-        self.seq = self.seq.wrapping_add(1);
-        let current = parse_info(&query(
-            self.transport.as_mut(),
-            1,
-            self.seq,
-            &[],
-            Instant::now() + Duration::from_secs(3),
-        )?)?;
-        if current != self.info || current != artifact.device {
-            return Err(DfuError::DeviceChanged);
-        }
+        self.revalidate(&artifact.device)?;
         if cancel.load(Ordering::SeqCst) {
             return Ok(FlashOutcome::CancelledBeforeErase);
         }

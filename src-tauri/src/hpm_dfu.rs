@@ -2,7 +2,8 @@
 //! validation and a token bind each write to the captured transport/identity.
 use crate::can_lease::{CanOwner, CanTransportGate};
 use crate::dfu_gate::{DfuBackend, DfuMutationGate};
-use crate::dfu_release::{download_latest, ReleaseSpec};
+use crate::dfu_release::{download_latest, DownloadedArtifact, ReleaseSpec};
+use crate::hpm_can_profiles::{BIMU_PRODUCT, BIMU_PROFILE, VENDOR};
 use hpm_usb_dfu::{
     v3, ArtifactKind, DeviceInfo, FlashOutcome, PreparedArtifact, Progress, ProgressStage,
     SecurityMode, GCAN_PRODUCT_CODE, LEGACY_BL_VERSION,
@@ -123,6 +124,7 @@ pub struct DeviceDto {
     transport: &'static str,
     node_id: Option<u8>,
     capabilities: u32,
+    online_available: bool,
 }
 impl From<&DeviceInfo> for DeviceDto {
     fn from(i: &DeviceInfo) -> Self {
@@ -157,6 +159,7 @@ impl From<&DeviceInfo> for DeviceDto {
             transport: "usb",
             node_id: None,
             capabilities: 0,
+            online_available: online_release_spec(i).is_ok(),
         }
     }
 }
@@ -206,6 +209,7 @@ impl DeviceDto {
             transport: if node.is_some() { "can" } else { "usb" },
             node_id: node,
             capabilities: i.capabilities,
+            online_available: bimu_release_spec(i).is_ok(),
         }
     }
 }
@@ -258,22 +262,45 @@ impl PreparedDto {
             release_version: release,
         }
     }
-    fn v3(token: String, a: &v3::Artifact, node: Option<u8>) -> Self {
+    fn v3(
+        token: String,
+        a: &v3::Artifact,
+        node: Option<u8>,
+        release_version: Option<String>,
+    ) -> Self {
         Self {
             token,
             device: DeviceDto::v3(a.device(), node),
-            artifact_kind: if a.signed { "signed_hpmota_v3" } else { "open_hpmota_v3" },
-            signature_state: if !a.signed { "unsigned_open" } else if a.device().capabilities & v3::CAP_OPEN != 0 { "package_signature_verified" } else { "product_root_verified" },
+            artifact_kind: if a.signed {
+                "signed_hpmota_v3"
+            } else {
+                "open_hpmota_v3"
+            },
+            signature_state: if !a.signed {
+                "unsigned_open"
+            } else if a.device().capabilities & v3::CAP_OPEN != 0 {
+                "package_signature_verified"
+            } else {
+                "product_root_verified"
+            },
             source_sha256: a.source_sha256.clone(),
             wire_image_sha256: hex::encode(Sha256::digest(a.image())),
             source_size: a.source_size,
             wire_image_size: a.image().len(),
             erase_size: a.image().len(),
             app_arv: Some(a.arv),
-            app_arv_state: if a.device().capabilities & v3::CAP_OPEN != 0 { "integrity_checked_enforced" } else { "signature_verified_enforced" },
+            app_arv_state: if a.device().capabilities & v3::CAP_OPEN != 0 {
+                "integrity_checked_enforced"
+            } else {
+                "signature_verified_enforced"
+            },
             pack_tool_version: None,
-            artifact_source: "local",
-            release_version: None,
+            artifact_source: if release_version.is_some() {
+                "r2"
+            } else {
+                "local"
+            },
+            release_version,
         }
     }
 }
@@ -482,7 +509,7 @@ pub async fn hpm_dfu_prepare(
         }
         Identity::V3(info) => {
             let p = v3::Artifact::parse(bytes, info).map_err(|e| e.to_string())?;
-            let dto = PreparedDto::v3(token.clone(), &p, node);
+            let dto = PreparedDto::v3(token.clone(), &p, node, None);
             (Artifact::V3(p), dto)
         }
     };
@@ -495,36 +522,96 @@ pub async fn hpm_dfu_prepare_latest(state: State<'_, DfuState>) -> CmdResult<Pre
     if state.is_active() {
         return Err("an upgrade is already running".into());
     }
-    let device = {
+    let (device, session) = {
         let mut i = state.inner.lock().unwrap();
         i.staged = None;
-        match i.probed_device.clone(){Some(Identity::Legacy(d))=>d,_=>return Err("online legacy gs_can releases are unavailable for this identity; V3 uses a local signed .hpmota/3".into())}
+        (
+            i.probed_device
+                .clone()
+                .ok_or("capture/probe the bootloader first")?,
+            i.session.clone(),
+        )
     };
-    let spec = online_release_spec(&device)?;
-    let artifact = download_latest(spec).await?;
-    let current = tauri::async_runtime::spawn_blocking(hpm_usb_dfu::probe_connected_device)
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())?;
-    if current != device {
-        return Err("USB device changed during download".into());
-    }
-    let prepared = hpm_usb_dfu::prepare_artifact_for_device(artifact.bytes, current)
-        .map_err(|e| e.to_string())?;
-    if prepared.summary().kind != ArtifactKind::LegacyHpmOtaV2
-        || prepared.summary().source_size != artifact.size
-        || prepared.summary().source_sha256_hex != artifact.sha256
-    {
-        return Err("online legacy artifact binding mismatch".into());
-    }
     let token = artifact_token()?;
-    let dto = PreparedDto::new(token.clone(), &prepared, "r2", Some(artifact.version));
-    state.inner.lock().unwrap().staged = Some(StagedArtifact {
-        token,
-        prepared: Artifact::Legacy(prepared),
-    });
+    let (prepared, dto) = match device {
+        Identity::Legacy(device) => {
+            let spec = online_release_spec(&device)?;
+            let artifact = download_latest(spec).await?;
+            let current = tauri::async_runtime::spawn_blocking(hpm_usb_dfu::probe_connected_device)
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
+            if current != device {
+                return Err("USB device changed during download".into());
+            }
+            let prepared = hpm_usb_dfu::prepare_artifact_for_device(artifact.bytes, current)
+                .map_err(|e| e.to_string())?;
+            if prepared.summary().kind != ArtifactKind::LegacyHpmOtaV2
+                || prepared.summary().source_size != artifact.size
+                || prepared.summary().source_sha256_hex != artifact.sha256
+            {
+                return Err("online legacy artifact binding mismatch".into());
+            }
+            let dto = PreparedDto::new(token.clone(), &prepared, "r2", Some(artifact.version));
+            (Artifact::Legacy(prepared), dto)
+        }
+        Identity::V3(device) => {
+            let spec = bimu_release_spec(&device)?;
+            let session = session.ok_or("capture session ended")?;
+            let artifact = download_latest(spec).await?;
+            // Preserve the CAN lease / USB claim and check that exact device again.
+            tauri::async_runtime::spawn_blocking({
+                let token = token.clone();
+                move || {
+                    let mut client = session.lock().unwrap();
+                    client.revalidate(&device).map_err(|e| e.to_string())?;
+                    prepare_online_v3(token, device, client.node_id(), artifact)
+                }
+            })
+            .await
+            .map_err(|e| e.to_string())??
+        }
+    };
+    state.inner.lock().unwrap().staged = Some(StagedArtifact { token, prepared });
     Ok(dto)
 }
+
+fn bimu_release_spec(device: &v3::DeviceInfo) -> CmdResult<ReleaseSpec<'static>> {
+    // The public bimu channel currently targets the OPEN PCB 1.1 only.
+    let required = v3::CAP_OPEN | v3::CAP_PLAINTEXT;
+    if device.product != BIMU_PRODUCT
+        || !device.hardware_valid
+        || device.hardware != 0x0001_0001
+        || device.format != 4
+        || device.encrypted
+        || device.capabilities & required != required
+        || device.floor > 32
+    {
+        return Err("no online release for this V3 hardware and security mode".into());
+    }
+    Ok(ReleaseSpec {
+        profile_id: BIMU_PROFILE,
+        vendor_id: VENDOR,
+        product_code: BIMU_PRODUCT,
+        artifact_extension: "hpmota",
+        max_artifact_bytes: MAX_HPM_ARTIFACT_BYTES,
+    })
+}
+
+fn prepare_online_v3(
+    token: String,
+    device: v3::DeviceInfo,
+    node: Option<u8>,
+    artifact: DownloadedArtifact,
+) -> CmdResult<(Artifact, PreparedDto)> {
+    let prepared = v3::Artifact::parse(artifact.bytes, device).map_err(|e| e.to_string())?;
+    if prepared.source_size != artifact.size || prepared.source_sha256 != artifact.sha256 {
+        return Err("online V3 artifact binding mismatch".into());
+    }
+    let dto = PreparedDto::v3(token, &prepared, node, Some(artifact.version));
+    Ok((Artifact::V3(prepared), dto))
+}
+
 fn online_release_spec(device: &DeviceInfo) -> CmdResult<ReleaseSpec<'static>> {
     if device.bl_version != LEGACY_BL_VERSION || device.product_code != GCAN_PRODUCT_CODE {
         return Err(format!(
@@ -670,7 +757,7 @@ mod tests {
     }
 
     #[test]
-    fn exact_secure_legacy_profile_is_the_only_online_route() {
+    fn only_exact_secure_legacy_profile_uses_gs_can_channel() {
         let spec = online_release_spec(&device(SecurityMode::ProductionConfidential)).unwrap();
         assert_eq!(spec.profile_id, HPM_PROFILE_ID);
         assert_eq!(spec.vendor_id, HEXMEOW_VENDOR_ID);
@@ -694,5 +781,48 @@ mod tests {
         let mut wrong_signing_domain = device(SecurityMode::ProductionConfidential);
         wrong_signing_domain.pubkey_fingerprint ^= 1;
         assert!(online_release_spec(&wrong_signing_domain).is_err());
+    }
+    fn open_bimu() -> v3::DeviceInfo {
+        v3::DeviceInfo {
+            uid: [0x42; 16],
+            chip_family: 0x01000200,
+            hardware: 0x10001,
+            hardware_valid: true,
+            product: BIMU_PRODUCT,
+            capabilities: 0x19f,
+            encrypted: false,
+            format: 4,
+            floor: 0,
+            pubkey_fingerprint: 0,
+        }
+    }
+
+    #[test]
+    fn only_open_bimu_pcb11_uses_the_bimu_channel() {
+        let d = open_bimu();
+        let spec = bimu_release_spec(&d).unwrap();
+        assert_eq!(
+            (spec.profile_id, spec.vendor_id, spec.product_code),
+            ("hpm-bimu-v3", 0x6865786d, 0x62696d75)
+        );
+        assert_eq!(spec.artifact_extension, "hpmota");
+        for node in [None, Some(31)] {
+            assert!(DeviceDto::v3(&d, node).online_available);
+        }
+        for change in [
+            |i: &mut v3::DeviceInfo| i.product = crate::hpm_can_profiles::EVK_PRODUCT,
+            |i: &mut v3::DeviceInfo| i.hardware = 0x10000,
+            |i: &mut v3::DeviceInfo| i.hardware_valid = false,
+            |i: &mut v3::DeviceInfo| i.encrypted = true,
+            |i: &mut v3::DeviceInfo| i.format = 3,
+            |i: &mut v3::DeviceInfo| i.capabilities &= !v3::CAP_OPEN,
+            |i: &mut v3::DeviceInfo| i.capabilities &= !v3::CAP_PLAINTEXT,
+            |i: &mut v3::DeviceInfo| i.floor = 33,
+        ] {
+            let mut other = d.clone();
+            change(&mut other);
+            assert!(bimu_release_spec(&other).is_err());
+            assert!(!DeviceDto::v3(&other, Some(31)).online_available);
+        }
     }
 }
